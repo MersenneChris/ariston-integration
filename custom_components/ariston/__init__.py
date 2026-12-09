@@ -343,7 +343,135 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 return
             sensor_values[VALUE] = cumulative_kwh
 
+        history_migrated = asyncio.Event()
+
+        def _hour_start_from_stat_row(row: dict) -> Optional[datetime]:
+            start = row.get("start")
+            if start is None:
+                return None
+            if isinstance(start, (int, float)):
+                moment = dt_util.utc_from_timestamp(float(start))
+            else:
+                moment = dt_util.as_utc(start)
+            return moment.replace(minute=0, second=0, microsecond=0)
+
+        async def _async_fetch_hourly_statistics(statistic_id: str) -> list:
+            from homeassistant.components.recorder.statistics import statistics_during_period
+
+            def _query():
+                return statistics_during_period(
+                    hass,
+                    datetime(2000, 1, 1, tzinfo=dt_util.UTC),
+                    None,
+                    {statistic_id},
+                    "hour",
+                    None,
+                    {"change", "state", "sum"},
+                )
+
+            try:
+                result = await _get_recorder_instance(hass).async_add_executor_job(_query)
+            except Exception as ex:  # noqa: BLE001
+                _LOGGER.warning("Could not read statistics for %s: %s", statistic_id, ex)
+                return []
+            return list(result.get(statistic_id) or [])
+
+        async def _async_copy_legacy_hp_history(lifetime_param: str) -> None:
+            """Copy hourly history from the old sensor statistic onto ariston:… 
+
+            The Energy dashboard uses the change in sum. Old rows contribute that
+            hourly change. Rows already stored on the new statistic (today's
+            import) keep their own hourly value. The cumulative sum is rebuilt
+            across the combined series so the dashboard does not jump.
+            """
+            external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+            legacy_statistic_id = hp_energy_entity_statistic_id(name, lifetime_param)
+            legacy_rows = await _async_fetch_hourly_statistics(legacy_statistic_id)
+            external_rows = await _async_fetch_hourly_statistics(external_statistic_id)
+            if not legacy_rows:
+                _LOGGER.info(
+                    "No hourly history on %s to copy",
+                    legacy_statistic_id,
+                )
+                return
+
+            hourly_kwh: dict[datetime, float] = {}
+            for row in legacy_rows:
+                start = _hour_start_from_stat_row(row)
+                if start is None or row.get("change") is None:
+                    continue
+                hourly_kwh[start] = float(row["change"])
+
+            external_starts = set()
+            for row in external_rows:
+                start = _hour_start_from_stat_row(row)
+                if start is None:
+                    continue
+                external_starts.add(start)
+                if row.get("state") is not None:
+                    hourly_kwh[start] = float(row["state"])
+                elif row.get("change") is not None:
+                    hourly_kwh[start] = float(row["change"])
+
+            missing = [start for start in hourly_kwh if start not in external_starts]
+            if not missing:
+                _LOGGER.info(
+                    "HP energy history already copied to %s",
+                    external_statistic_id,
+                )
+                return
+
+            cumulative = 0.0
+            payload = []
+            for start in sorted(hourly_kwh):
+                kwh = round(hourly_kwh[start], 6)
+                cumulative = round(cumulative + kwh, 6)
+                payload.append({"start": start, "state": kwh, "sum": cumulative})
+
+            metadata = _sum_external_stat_metadata(
+                f"{name} hourly {sensors_default[lifetime_param][0]}",
+                external_statistic_id,
+                DOMAIN,
+            )
+            for offset in range(0, len(payload), 500):
+                chunk = payload[offset : offset + 500]
+                async_add_external_statistics(hass, metadata, chunk)
+                await _get_recorder_instance(hass).async_block_till_done()
+
+            running_sum_by_stat_id.pop(external_statistic_id, None)
+            _LOGGER.info(
+                "Copied %d historical hours from %s to %s (total sum %.3f kWh)",
+                len(missing),
+                legacy_statistic_id,
+                external_statistic_id,
+                cumulative,
+            )
+
+        async def _async_migrate_legacy_hp_history() -> None:
+            try:
+                for _ in range(60):
+                    if "recorder" in hass.config.components:
+                        break
+                    await asyncio.sleep(5)
+                else:
+                    _LOGGER.warning(
+                        "Skipped copying HP energy history; recorder was not ready"
+                    )
+                    return
+                for lifetime_param in HP_ENERGY_LIFETIME_PARAMS:
+                    try:
+                        await _async_copy_legacy_hp_history(lifetime_param)
+                    except Exception as ex:  # noqa: BLE001
+                        _LOGGER.error(
+                            "Failed to copy HP energy history for %s: %s",
+                            lifetime_param,
+                            ex,
+                        )
+            finally:
+                history_migrated.set()
+
         async def _async_import_hp_slot_statistics(changed_data: dict):
+            await history_migrated.wait()
             if "recorder" not in hass.config.components:
                 _LOGGER.warning(
                     "HP energy import skipped: recorder component not loaded yet"
@@ -588,6 +716,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 "HP energy statistics bootstrap timed out; imports will run on next slot update"
             )
 
+        hass.async_create_task(_async_migrate_legacy_hp_history())
         hass.async_create_task(_async_bootstrap_hp_energy_import())
 
         external_energy_stat_ids = [
