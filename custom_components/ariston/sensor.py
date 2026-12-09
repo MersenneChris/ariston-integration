@@ -418,6 +418,16 @@ class AristonSensor(SensorEntity):
             start_val = 0.0
         return end_val - start_val
 
+    def _note_scop_wait(self, slug: str, reason: str) -> None:
+        """Remember why SCOP is still empty, and log that reason once."""
+        cache = self._scop_cache_by_slug.get(slug) or {}
+        if cache.get("wait_reason") == reason:
+            return
+        cache = dict(cache)
+        cache["wait_reason"] = reason
+        self._scop_cache_by_slug[slug] = cache
+        _LOGGER.info("SCOP sensors waiting: %s", reason)
+
     def _refresh_scop_cache_if_needed(self):
         slug = slugify(self._device_name)
         now = datetime.now()
@@ -427,12 +437,16 @@ class AristonSensor(SensorEntity):
         snapshot_day_iso = today.isoformat()
         cache = self._scop_cache_by_slug.get(slug)
 
-        # Prefer to compute during 00:00-02:00 window, but if HA was down then,
-        # allow first computation later in the day as a fallback.
-        in_window = local_now.hour < 2
-        if cache and cache.get("snapshot_day") == snapshot_day_iso:
+        if (
+            cache
+            and cache.get("snapshot_day") == snapshot_day_iso
+            and cache.get("scop_running") is not None
+            and cache.get("scop_365d") is not None
+        ):
             return
-        if (not in_window) and cache and cache.get("snapshot_day") == snapshot_day_iso:
+
+        if self.hass and self.hass.data.get(DATA_ARISTON, {}).get("recorder_busy"):
+            self._note_scop_wait(slug, "statistics import is still running")
             return
 
         cutoff_dt_local = local_now.replace(
@@ -463,6 +477,16 @@ class AristonSensor(SensorEntity):
             entries = self._safe_get_last_statistics(sid, sample_count)
             points_by_id[sid] = self._sum_points(entries)
 
+        missing = [sid for sid, points in points_by_id.items() if not points]
+        if missing:
+            # Do not cache this. An empty read during startup was being kept all day,
+            # which left both SCOP sensors unavailable.
+            self._note_scop_wait(
+                slug,
+                "no hourly statistics yet for " + ", ".join(missing),
+            )
+            return
+
         produced_at_cutoff = sum(self._sum_at_or_before(points_by_id[sid], cutoff_ts) or 0.0 for sid in produced_ids)
         consumed_at_cutoff = sum(self._sum_at_or_before(points_by_id[sid], cutoff_ts) or 0.0 for sid in consumed_ids)
         scop_running = round(produced_at_cutoff / consumed_at_cutoff, 3) if consumed_at_cutoff > 0 else None
@@ -471,12 +495,22 @@ class AristonSensor(SensorEntity):
         delta_cons = sum(self._delta_between(points_by_id[sid], start_365_ts, cutoff_ts) or 0.0 for sid in consumed_ids)
         scop_365d = round(delta_prod / delta_cons, 3) if delta_cons > 0 else None
 
+        if scop_running is None or scop_365d is None:
+            self._note_scop_wait(slug, "consumed energy before today is still 0")
+            return
+
         self._scop_cache_by_slug[slug] = {
             "updated": now,
             "snapshot_day": snapshot_day_iso,
             "scop_running": scop_running,
             "scop_365d": scop_365d,
         }
+        _LOGGER.info(
+            "SCOP calculated for %s: running %s, 365d %s",
+            self._device_name,
+            scop_running,
+            scop_365d,
+        )
 
 
     def update(self):
