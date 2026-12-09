@@ -344,6 +344,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             sensor_values[VALUE] = cumulative_kwh
 
         history_migrated = asyncio.Event()
+        import_lock = asyncio.Lock()
+
+        def _set_recorder_busy(busy: bool) -> None:
+            """Keep entity polls off the statistics tables while we write them."""
+            hass.data.setdefault(DATA_ARISTON, {})["recorder_busy"] = busy
 
         def _hour_start_from_stat_row(row: dict) -> Optional[datetime]:
             start = row.get("start")
@@ -433,10 +438,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 external_statistic_id,
                 DOMAIN,
             )
+            # Queue the rows and yield. Joining the recorder after every chunk
+            # stalls Home Assistant while entity polls are also reading statistics.
             for offset in range(0, len(payload), 500):
                 chunk = payload[offset : offset + 500]
                 async_add_external_statistics(hass, metadata, chunk)
-                await _get_recorder_instance(hass).async_block_till_done()
+                await asyncio.sleep(0)
+            await _get_recorder_instance(hass).async_block_till_done()
 
             running_sum_by_stat_id.pop(external_statistic_id, None)
             _LOGGER.info(
@@ -448,6 +456,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
 
         async def _async_migrate_legacy_hp_history() -> None:
+            _set_recorder_busy(True)
             try:
                 for _ in range(60):
                     if "recorder" in hass.config.components:
@@ -468,10 +477,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             ex,
                         )
             finally:
+                _set_recorder_busy(False)
                 history_migrated.set()
 
         async def _async_import_hp_slot_statistics(changed_data: dict):
             await history_migrated.wait()
+            if import_lock.locked():
+                return
+            await import_lock.acquire()
+            _set_recorder_busy(True)
+            try:
+                await _async_import_hp_slot_statistics_locked(changed_data)
+            finally:
+                _set_recorder_busy(False)
+                import_lock.release()
+
+        async def _async_import_hp_slot_statistics_locked(changed_data: dict):
             if "recorder" not in hass.config.components:
                 _LOGGER.warning(
                     "HP energy import skipped: recorder component not loaded yet"

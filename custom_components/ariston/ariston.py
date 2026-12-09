@@ -450,11 +450,8 @@ class AristonHandler:
         # logs on the package logger; keep both at the configured level.
         logging.getLogger("custom_components.ariston").setLevel(self._logging_level)
         self._LOGGER.setLevel(self._logging_level)
-        self._console_handler = logging.StreamHandler()
-        self._console_handler.setLevel(self._logging_level)
-        self._formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        self._console_handler.setFormatter(self._formatter)
-        self._LOGGER.addHandler(self._console_handler)
+        # Do not attach a StreamHandler. Home Assistant already logs this logger,
+        # and a stderr handler re-enters that capture and can deadlock the poll thread.
 
         if not isinstance(max_zones, int) or max_zones < 1 or max_zones > 6:
             raise Exception("max_zones must be between 1 and 6")
@@ -1380,63 +1377,65 @@ class AristonHandler:
                     self._ariston_sensors[lifetime_param][self._VALUE] = 0
                 self._ariston_sensors[lifetime_param][self._UNITS] = self._UNIT_KWH
 
-            self._subscribers_sensors_inform_hp_slots()
-        else:
-            self._subscribers_sensors_inform()
+    def _fetch_http_response(self, request_type):
+        """HTTP fetch. Must not hold ``_data_lock`` — the poll scheduler uses that lock."""
+        if request_type == self._REQUEST_MAIN:
+            request_data = {
+                "useCache": False,
+                "items": [],
+                "features": self._features
+                }
+            for param in self._MAP_ARISTON_ZONE_0_PARAMS.values():
+                request_data['items'].append({"id": param, "zn":0})
+            if self._zones:
+                for zone in self._zones:
+                    for param in self._MAP_ARISTON_MULTIZONE_PARAMS.values():
+                        request_data['items'].append({"id": param, "zn":zone})
+            return self._api_client.get_main_data(self._plant_id, request_data)
+
+        if request_type == self._REQUEST_ERRORS:
+            return self._api_client.get_errors(self._plant_id)
+
+        if request_type == self._REQUEST_CH_SCHEDULE:
+            return self._api_client.get_ch_schedule(self._plant_id)
+
+        if request_type == self._REQUEST_DHW_SCHEDULE:
+            return self._api_client.get_dhw_schedule(self._plant_id)
+
+        if request_type == self._REQUEST_ADDITIONAL:
+            return self._api_client.get_additional_data(
+                self._plant_id, self._other_parameters)
+
+        if request_type == self._REQUEST_HP_ENERGY:
+            self._LOGGER.debug(
+                "Fetching heat pump energy data for plant '%s' (features: %s)",
+                self._plant_id,
+                len(self._features),
+            )
+            resp = self._api_client.get_heat_pump_energy_data(
+                self._plant_id, self._features)
+            self._LOGGER.debug(
+                "Fetched heat pump energy response status: %s",
+                getattr(resp, "status_code", "unknown"),
+            )
+            return resp
+
+        raise Exception(f"Unsupported request {request_type}")
 
     def _get_http_data(self, request_type=""):
         """Common fetching of http data"""
         self._login_session()
         if self._login and self._plant_id != "":
-
-            if request_type == self._REQUEST_MAIN:
-                request_data = {
-                    "useCache": False,
-                    "items": [],
-                    "features": self._features
-                    }
-                for param in self._MAP_ARISTON_ZONE_0_PARAMS.values():
-                    request_data['items'].append({"id": param, "zn":0})
-                if self._zones:
-                    for zone in self._zones:
-                        for param in self._MAP_ARISTON_MULTIZONE_PARAMS.values():
-                            request_data['items'].append({"id": param, "zn":zone})
-                with self._data_lock:
-                    resp = self._api_client.get_main_data(
-                        self._plant_id, request_data)
-                    self._store_data(resp, request_type)
-
-            elif request_type == self._REQUEST_ERRORS:
-                with self._data_lock:
-                    resp = self._api_client.get_errors(self._plant_id)
-                    self._store_data(resp, request_type)
-
-            elif request_type == self._REQUEST_CH_SCHEDULE:
-                with self._data_lock:
-                    resp = self._api_client.get_ch_schedule(self._plant_id)
-                    self._store_data(resp, request_type)
-
-            elif request_type == self._REQUEST_DHW_SCHEDULE:
-                with self._data_lock:
-                    resp = self._api_client.get_dhw_schedule(self._plant_id)
-                    self._store_data(resp, request_type)
-
-            elif request_type == self._REQUEST_ADDITIONAL:
-                with self._data_lock:
-                    resp = self._api_client.get_additional_data(
-                        self._plant_id, self._other_parameters)
-                    self._store_data(resp, request_type)
-
-            elif request_type == self._REQUEST_HP_ENERGY:
-                with self._data_lock:
-                    self._LOGGER.debug(
-                        f"Fetching heat pump energy data for plant '{self._plant_id}' (features: {len(self._features)})")
-                    resp = self._api_client.get_heat_pump_energy_data(
-                        self._plant_id, self._features)
-                    self._LOGGER.debug(
-                        f"Fetched heat pump energy response status: {getattr(resp, 'status_code', 'unknown')}")
-                    self._store_data(resp, request_type)
-
+            # Network I/O stays outside _data_lock. Holding that lock across a
+            # request (or a subscriber that waits on Home Assistant) blocks the
+            # scheduler, and the scheduler used to cancel the next poll first.
+            resp = self._fetch_http_response(request_type)
+            with self._data_lock:
+                self._store_data(resp, request_type)
+            if request_type == self._REQUEST_HP_ENERGY:
+                self._subscribers_sensors_inform_hp_slots()
+            else:
+                self._subscribers_sensors_inform()
         else:
             self._LOGGER.warning(f"Not properly logged in to read {request_type}")
             raise Exception(f"Not properly logged in to read {request_type}")
@@ -1444,26 +1443,45 @@ class AristonHandler:
         return True
 
 
+    def _arm_next_poll(self, retry_in):
+        """Schedule the following poll cycle. Safe to call more than once."""
+        if not self._started:
+            return
+        previous = self._timer_periodic_read
+        self._timer_periodic_read = threading.Timer(retry_in, self._queue_get_data)
+        self._timer_periodic_read.start()
+        if previous is not None and previous is not self._timer_periodic_read:
+            previous.cancel()
+
     def _queue_get_data(self):
-        """Queue all request items"""
-        with self._data_lock:
-            # schedule next get request
-            if self._errors >= self._MAX_ERRORS:
-                # give a little rest to the system if too many errors
-                retry_in = self._get_period_time * self._WAIT_PERIOD_MULTIPLYER
-            else:
-                # work as usual
-                retry_in = self._get_period_time
-            self._timer_periodic_read.cancel()
-            if not self.available or self._errors > 0:
-                # Initial or error situation, use main request
-                if self.available and self._last_request == self._REQUEST_ADDITIONAL and self._last_request in self._requests_lists[0]:
-                    # Potential error with parameters where they are removed 1 by 1 request
-                    request_to_send = self._last_request
-                else:
-                    request_to_send = self._requests_lists[0][0]
-            else:
-                if self._set_requests[self._REQUEST_MAIN]:
+        """Queue all request items.
+
+        The next cycle is armed in ``finally`` so a lock wait, a log stall, or an
+        exception cannot stop polling for good.
+        """
+        retry_in = self._get_period_time
+        try:
+            if not self._data_lock.acquire(timeout=5):
+                self._LOGGER.error(
+                    "Ariston poll lock still held after 5s; skipping this request and retrying"
+                )
+                return
+            try:
+                if self._errors >= self._MAX_ERRORS:
+                    # give a little rest to the system if too many errors
+                    retry_in = self._get_period_time * self._WAIT_PERIOD_MULTIPLYER
+                if not self.available or self._errors > 0:
+                    # Initial or error situation, use main request
+                    if (
+                        self.available
+                        and self._last_request == self._REQUEST_ADDITIONAL
+                        and self._last_request in self._requests_lists[0]
+                    ):
+                        # Potential error with parameters where they are removed 1 by 1 request
+                        request_to_send = self._last_request
+                    else:
+                        request_to_send = self._requests_lists[0][0]
+                elif self._set_requests[self._REQUEST_MAIN]:
                     # Changing parameters
                     request_to_send = self._REQUEST_MAIN
                 elif self._set_requests[self._REQUEST_ADDITIONAL]:
@@ -1475,16 +1493,15 @@ class AristonHandler:
                     if len(self._requests_lists[0]) <= last_index + 1:
                         # Last request was the last item
                         if self._requests_lists[1]:
-                            # There are requests
-                            last_index_low_prio = self._requests_lists[1].index(self._last_request_low_prio)
+                            last_index_low_prio = self._requests_lists[1].index(
+                                self._last_request_low_prio
+                            )
                             if len(self._requests_lists[1]) <= last_index_low_prio + 1:
-                                # Last request in low prio item
                                 request_to_send = self._requests_lists[1][0]
                             else:
                                 request_to_send = self._requests_lists[1][last_index_low_prio + 1]
                             self._last_request_low_prio = request_to_send
                         else:
-                            # No low prio requests
                             request_to_send = self._requests_lists[0][0]
                     else:
                         request_to_send = self._requests_lists[0][last_index + 1]
@@ -1498,15 +1515,24 @@ class AristonHandler:
                     self._last_request_low_prio = request_to_send
                 else:
                     request_to_send = self._requests_lists[0][0]
-            self._last_request = request_to_send
+                self._last_request = request_to_send
 
-            if self._started:
-                self._LOGGER.info(f'Shall send next request in {retry_in} seconds, current request is {request_to_send}')
-                self._timer_queue_delay = threading.Timer(self._TIME_SPLIT, self._control_availability_state, [request_to_send])
-                self._timer_queue_delay.start()
-                self._timer_periodic_read = threading.Timer(retry_in, self._queue_get_data)
-                self._timer_periodic_read.start()
-                
+                if self._started:
+                    self._timer_queue_delay = threading.Timer(
+                        self._TIME_SPLIT, self._control_availability_state, [request_to_send]
+                    )
+                    self._timer_queue_delay.start()
+                    self._LOGGER.info(
+                        "Shall send next request in %s seconds, current request is %s",
+                        retry_in,
+                        request_to_send,
+                    )
+            finally:
+                self._data_lock.release()
+        except Exception as ex:
+            self._LOGGER.exception("Ariston poll schedule failed: %s", ex)
+        finally:
+            self._arm_next_poll(retry_in)
 
     def _error_detected(self):
         """Error detected"""

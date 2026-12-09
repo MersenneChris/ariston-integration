@@ -334,6 +334,10 @@ class AristonSensor(SensorEntity):
         """Read statistics via recorder helper API (no direct SQL)."""
         if not _RECORDER_STATS_AVAILABLE or not self.hass:
             return []
+        # The history copy and the hourly import join the recorder. A poll that
+        # reads the same tables at the same time can stall both.
+        if self.hass.data.get(DATA_ARISTON, {}).get("recorder_busy"):
+            return []
 
         try:
             data = get_last_statistics(self.hass, count, statistic_id, False, {"sum", "start"})
