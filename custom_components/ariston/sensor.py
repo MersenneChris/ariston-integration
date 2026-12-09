@@ -65,6 +65,8 @@ from .const import (
     PARAM_HP_SCOP_RUNNING,
     PARAM_HP_SCOP_365D,
     PARAM_VERSION,
+    HP_ENERGY_LIFETIME_PARAMS,
+    DOMAIN,
     VALUE,
     UNITS,
     ATTRIBUTES,
@@ -151,10 +153,11 @@ sensors_default = {
     PARAM_HP_DHW_PRODUCED_TODAY: [SENSOR_HP_DHW_PRODUCED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
     PARAM_HP_CH_CONSUMED_TODAY: [SENSOR_HP_CH_CONSUMED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
     PARAM_HP_DHW_CONSUMED_TODAY: [SENSOR_HP_DHW_CONSUMED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
-    PARAM_HP_CH_PRODUCED_LIFETIME: [SENSOR_HP_CH_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.TOTAL_INCREASING],
-    PARAM_HP_DHW_PRODUCED_LIFETIME: [SENSOR_HP_DHW_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.TOTAL_INCREASING],
-    PARAM_HP_CH_CONSUMED_LIFETIME: [SENSOR_HP_CH_CONSUMED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.TOTAL_INCREASING],
-    PARAM_HP_DHW_CONSUMED_LIFETIME: [SENSOR_HP_DHW_CONSUMED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.TOTAL_INCREASING],
+    # No state_class: cumulative hourly detail is importer-owned external statistics.
+    PARAM_HP_CH_PRODUCED_LIFETIME: [SENSOR_HP_CH_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
+    PARAM_HP_DHW_PRODUCED_LIFETIME: [SENSOR_HP_DHW_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
+    PARAM_HP_CH_CONSUMED_LIFETIME: [SENSOR_HP_CH_CONSUMED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
+    PARAM_HP_DHW_CONSUMED_LIFETIME: [SENSOR_HP_DHW_CONSUMED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
     # COP is a ratio, not electrical power factor. Keep device_class unset.
     PARAM_HP_CH_COP: [SENSOR_HP_CH_COP, None, "mdi:gauge", SensorStateClass.MEASUREMENT],
     PARAM_HP_DHW_COP: [SENSOR_HP_DHW_COP, None, "mdi:gauge", SensorStateClass.MEASUREMENT],
@@ -316,6 +319,10 @@ class AristonSensor(SensorEntity):
         sensor_name = SENSORS[param_name][0]
         return f"sensor.{slugify(f'{self._device_name} {sensor_name}')}"
 
+    def _hp_energy_external_statistic_id(self, lifetime_param: str) -> str:
+        sensor_name = SENSORS[lifetime_param][0]
+        return f"{DOMAIN}:{slugify(f'{self._device_name} {sensor_name}')}"
+
     def _safe_get_last_statistics(self, statistic_id, count):
         """Read statistics via recorder helper API (no direct SQL)."""
         if not _RECORDER_STATS_AVAILABLE or not self.hass:
@@ -430,12 +437,12 @@ class AristonSensor(SensorEntity):
         start_365_ts = (cutoff_dt_local - timedelta(days=365)).timestamp()
 
         produced_ids = (
-            self._statistic_id_from_param(PARAM_HP_CH_PRODUCED_LIFETIME),
-            self._statistic_id_from_param(PARAM_HP_DHW_PRODUCED_LIFETIME),
+            self._hp_energy_external_statistic_id(PARAM_HP_CH_PRODUCED_LIFETIME),
+            self._hp_energy_external_statistic_id(PARAM_HP_DHW_PRODUCED_LIFETIME),
         )
         consumed_ids = (
-            self._statistic_id_from_param(PARAM_HP_CH_CONSUMED_LIFETIME),
-            self._statistic_id_from_param(PARAM_HP_DHW_CONSUMED_LIFETIME),
+            self._hp_energy_external_statistic_id(PARAM_HP_CH_CONSUMED_LIFETIME),
+            self._hp_energy_external_statistic_id(PARAM_HP_DHW_CONSUMED_LIFETIME),
         )
 
         # Pull enough samples to span a full rolling year at hourly cadence.
@@ -476,6 +483,21 @@ class AristonSensor(SensorEntity):
                 self._state = self._api.version
                 return
             if not self._api.available:
+                return
+            if self._sensor_type in HP_ENERGY_LIFETIME_PARAMS:
+                statistic_id = self._hp_energy_external_statistic_id(self._sensor_type)
+                entries = self._safe_get_last_statistics(statistic_id, 5)
+                points = self._sum_points(entries)
+                self._state = self._latest_sum(points)
+                if self._state is None:
+                    self._state = self._api.sensor_values[self._sensor_type][VALUE]
+                self._attrs = {
+                    "energy_statistic_id": statistic_id,
+                    "energy_dashboard_hint": (
+                        "Use this statistic ID (not the sensor entity) as the Energy "
+                        "Dashboard consumption source for hour-by-hour heat pump history."
+                    ),
+                }
                 return
             self._state = self._api.sensor_values[self._sensor_type][VALUE]
             self._attrs = self._api.sensor_values[self._sensor_type][ATTRIBUTES]

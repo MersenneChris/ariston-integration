@@ -31,7 +31,7 @@
           "max_set_retries": "Max set retries (1-10)",
           "logging": "Logging level",
           "num_ch_zones": "Number of CH zones (1-6)",
-          "hp_slot_mode": "Energy slot granularity (verbatim = 2-hour slots as-is; split = divide evenly across two 1-hour slots)"
+          "hp_slot_mode": "Closed 2-hour Ariston buckets: split = assign energy evenly to both hours (better day profile); verbatim = full bucket at slot start"
         }
       }
     }

@@ -16,7 +16,11 @@ from homeassistant.const import (
 )
 
 try:
-    from homeassistant.components.recorder.statistics import async_import_statistics, get_last_statistics
+    from homeassistant.components.recorder.statistics import (
+        async_add_external_statistics,
+        async_import_statistics,
+        get_last_statistics,
+    )
     from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
     from homeassistant.components.recorder import get_instance as _get_recorder_instance
     _RECORDER_STATS_AVAILABLE = True
@@ -29,6 +33,7 @@ from .const import param_zoned
 from .binary_sensor import binary_sensors_default
 from .const import (
     DOMAIN,
+    VALUE,
     DATA_ARISTON,
     DEVICES,
     SERVICE_SET_DATA,
@@ -64,6 +69,7 @@ from .const import (
     PARAM_HP_SCOP_365D,
     CONF_HP_SLOT_MODE,
     HP_SLOT_MODE_SPLIT,
+    HP_ENERGY_LIFETIME_PARAMS,
 )
 from .sensor import sensors_default
 from .switch import switches_default
@@ -210,7 +216,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             sensor_name = sensors_default[sensor_param][0]
             return f"sensor.{slugify(f'{name} {sensor_name}')}"
 
-        async def _init_stat_state(statistic_id: str) -> float:
+        def _hp_energy_external_statistic_id(lifetime_param: str) -> str:
+            """External statistic ID used for Energy Dashboard hourly imports."""
+            sensor_name = sensors_default[lifetime_param][0]
+            return f"{DOMAIN}:{slugify(f'{name} {sensor_name}')}"
+
+        async def _query_stat_entries(statistic_id: str):
+            try:
+                return await _get_recorder_instance(hass).async_add_executor_job(
+                    get_last_statistics, hass, 50, statistic_id, False, {"sum", "start"}
+                )
+            except Exception as ex:  # noqa: BLE001
+                _LOGGER.warning("Could not query DB state for %s: %s", statistic_id, ex)
+                return {}
+
+        async def _init_stat_state(external_statistic_id: str, legacy_entity_statistic_id: str) -> float:
             """Seed running sum and already-imported starts from the recorder DB.
 
             Queried directly from the recorder DB so the state survives HA restarts.
@@ -235,15 +255,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 dt_util.now().replace(hour=0, minute=0, second=0, microsecond=0)
             )
             today_midnight_ts = today_midnight_utc.timestamp()
-            try:
-                last_stats = await _get_recorder_instance(hass).async_add_executor_job(
-                    get_last_statistics, hass, 50, statistic_id, False, {"sum", "start"}
-                )
-            except Exception as ex:  # noqa: BLE001
-                _LOGGER.warning("Could not query DB state for %s: %s", statistic_id, ex)
-                return 0.0
 
-            entries = last_stats.get(statistic_id, [])
+            entries = []
+            for statistic_id in (external_statistic_id, legacy_entity_statistic_id):
+                last_stats = await _query_stat_entries(statistic_id)
+                entries = last_stats.get(statistic_id, [])
+                if entries:
+                    break
             if not entries:
                 return 0.0
 
@@ -270,12 +288,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             today_rows = sum(1 for e in valid_entries if _entry_ts(e) >= today_midnight_ts)
             _LOGGER.debug(
                 "DB baseline for %s: baseline_pre_midnight=%.6f, latest_sum_any_day=%.6f, existing_today_rows=%d",
-                statistic_id,
+                external_statistic_id,
                 baseline_sum,
                 latest_sum,
                 today_rows,
             )
             return baseline_sum
+
+        def _push_lifetime_sensor_value(lifetime_param: str, cumulative_kwh: float) -> None:
+            sensor_values = api.ariston_api.sensor_values.get(lifetime_param)
+            if not sensor_values:
+                return
+            sensor_values[VALUE] = cumulative_kwh
 
         async def _async_import_hp_slot_statistics(changed_data: dict):
             if "recorder" not in hass.config.components:
@@ -318,13 +342,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
                 slot_points.sort(key=lambda item: item[0])
 
-                statistic_id = _statistic_id_from_param(
-                    _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
+                lifetime_param = _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
+                external_statistic_id = _hp_energy_external_statistic_id(lifetime_param)
+                legacy_entity_statistic_id = _statistic_id_from_param(lifetime_param)
+                imported_starts = imported_slots_by_stat_id.setdefault(
+                    external_statistic_id, set()
                 )
-                imported_starts = imported_slots_by_stat_id.setdefault(statistic_id, set())
 
-                if statistic_id not in running_sum_by_stat_id:
-                    running_sum_by_stat_id[statistic_id] = await _init_stat_state(statistic_id)
+                if external_statistic_id not in running_sum_by_stat_id:
+                    running_sum_by_stat_id[external_statistic_id] = await _init_stat_state(
+                        external_statistic_id, legacy_entity_statistic_id
+                    )
 
                 stats_payload = []
                 for slot_start, slot_value in slot_points:
@@ -338,8 +366,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             hour_key = hour_start.isoformat()
                             if hour_key in imported_starts:
                                 continue
-                            running_sum_by_stat_id[statistic_id] = round(
-                                running_sum_by_stat_id[statistic_id] + half_value,
+                            running_sum_by_stat_id[external_statistic_id] = round(
+                                running_sum_by_stat_id[external_statistic_id] + half_value,
                                 6,
                             )
                             imported_starts.add(hour_key)
@@ -347,15 +375,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                                 StatisticData(
                                     start=hour_start,
                                     state=half_value,
-                                    sum=running_sum_by_stat_id[statistic_id],
+                                    sum=running_sum_by_stat_id[external_statistic_id],
                                 )
                             )
                     else:
                         # Verbatim: one record at the slot start with the full value.
                         if slot_key in imported_starts:
                             continue
-                        running_sum_by_stat_id[statistic_id] = round(
-                            running_sum_by_stat_id[statistic_id] + slot_value,
+                        running_sum_by_stat_id[external_statistic_id] = round(
+                            running_sum_by_stat_id[external_statistic_id] + slot_value,
                             6,
                         )
                         imported_starts.add(slot_key)
@@ -363,7 +391,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             StatisticData(
                                 start=slot_start,
                                 state=slot_value,
-                                sum=running_sum_by_stat_id[statistic_id],
+                                sum=running_sum_by_stat_id[external_statistic_id],
                             )
                         )
 
@@ -373,12 +401,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 metadata = StatisticMetaData(
                     has_mean=False,
                     has_sum=True,
-                    name=None,
-                    source="recorder",
-                    statistic_id=statistic_id,
+                    name=sensors_default[lifetime_param][0],
+                    source=DOMAIN,
+                    statistic_id=external_statistic_id,
                     unit_of_measurement="kWh",
                 )
-                async_import_statistics(hass, metadata, stats_payload)
+                async_add_external_statistics(hass, metadata, stats_payload)
+                _push_lifetime_sensor_value(
+                    lifetime_param, running_sum_by_stat_id[external_statistic_id]
+                )
 
         def _safe_float(value):
             try:
@@ -453,6 +484,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
 
         api.ariston_api.subscribe_sensors(_schedule_recorder_tasks)
+        energy_stat_ids = sorted(
+            _hp_energy_external_statistic_id(p) for p in HP_ENERGY_LIFETIME_PARAMS
+        )
+        _LOGGER.info(
+            "HP Energy Dashboard: configure device consumption using external statistics "
+            "(Settings → Energy → add individual device → pick statistic ID), e.g. %s. "
+            "Use integration option hp_slot_mode=split to spread each closed 2h Ariston "
+            "bucket across its two hours for day-profile charts.",
+            ", ".join(energy_stat_ids),
+        )
     else:
         _LOGGER.warning("Recorder statistics helpers are unavailable; HP slot LTS import is disabled")
 

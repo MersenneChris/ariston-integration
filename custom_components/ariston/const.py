@@ -68,6 +68,14 @@ PARAM_HP_CH_PRODUCED_LIFETIME = 'hp_ch_produced_lifetime'
 PARAM_HP_DHW_PRODUCED_LIFETIME = 'hp_dhw_produced_lifetime'
 PARAM_HP_CH_CONSUMED_LIFETIME = 'hp_ch_consumed_lifetime'
 PARAM_HP_DHW_CONSUMED_LIFETIME = 'hp_dhw_consumed_lifetime'
+
+# Importer-owned cumulative energy; hourly detail lives in external statistics.
+HP_ENERGY_LIFETIME_PARAMS = (
+    PARAM_HP_CH_PRODUCED_LIFETIME,
+    PARAM_HP_DHW_PRODUCED_LIFETIME,
+    PARAM_HP_CH_CONSUMED_LIFETIME,
+    PARAM_HP_DHW_CONSUMED_LIFETIME,
+)
 PARAM_HP_CH_COP = 'hp_ch_cop'
 PARAM_HP_DHW_COP = 'hp_dhw_cop'
 PARAM_HP_TOTAL_PRODUCED_TODAY = 'hp_total_produced_today'
