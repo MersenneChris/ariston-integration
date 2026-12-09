@@ -69,7 +69,7 @@ PARAM_HP_DHW_PRODUCED_LIFETIME = 'hp_dhw_produced_lifetime'
 PARAM_HP_CH_CONSUMED_LIFETIME = 'hp_ch_consumed_lifetime'
 PARAM_HP_DHW_CONSUMED_LIFETIME = 'hp_dhw_consumed_lifetime'
 
-# Importer-owned cumulative energy; hourly detail lives in external statistics.
+# Display entities for cumulative kWh; hourly Energy data uses ariston:… external statistics.
 HP_ENERGY_LIFETIME_PARAMS = (
     PARAM_HP_CH_PRODUCED_LIFETIME,
     PARAM_HP_DHW_PRODUCED_LIFETIME,

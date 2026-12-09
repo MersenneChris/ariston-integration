@@ -66,7 +66,6 @@ from .const import (
     PARAM_HP_SCOP_365D,
     PARAM_VERSION,
     HP_ENERGY_LIFETIME_PARAMS,
-    DOMAIN,
     VALUE,
     UNITS,
     ATTRIBUTES,
@@ -153,7 +152,7 @@ sensors_default = {
     PARAM_HP_DHW_PRODUCED_TODAY: [SENSOR_HP_DHW_PRODUCED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
     PARAM_HP_CH_CONSUMED_TODAY: [SENSOR_HP_CH_CONSUMED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
     PARAM_HP_DHW_CONSUMED_TODAY: [SENSOR_HP_DHW_CONSUMED_TODAY, SensorDeviceClass.ENERGY, "mdi:flash", SensorStateClass.MEASUREMENT],
-    # No state_class: cumulative hourly detail is importer-owned external statistics.
+    # Display-only: hourly energy is in external statistics (see hp_energy_external_statistic_id).
     PARAM_HP_CH_PRODUCED_LIFETIME: [SENSOR_HP_CH_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
     PARAM_HP_DHW_PRODUCED_LIFETIME: [SENSOR_HP_DHW_PRODUCED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
     PARAM_HP_CH_CONSUMED_LIFETIME: [SENSOR_HP_CH_CONSUMED_LIFETIME, SensorDeviceClass.ENERGY, "mdi:flash", None],
@@ -182,6 +181,18 @@ for param in sensors_default:
                 SENSORS[param][3],
             )
         del SENSORS[param]
+
+
+def hp_energy_external_statistic_id(device_name: str, lifetime_param: str) -> str:
+    """Statistic ID for importer-owned HP energy (Energy Dashboard source)."""
+    sensor_name = sensors_default[lifetime_param][0]
+    return f"{DOMAIN}:{slugify(f'{device_name} {sensor_name}')}"
+
+
+def hp_energy_entity_statistic_id(device_name: str, lifetime_param: str) -> str:
+    """Legacy entity statistic ID (pre-external migration baseline only)."""
+    sensor_name = sensors_default[lifetime_param][0]
+    return f"sensor.{slugify(f'{device_name} {sensor_name}')}"
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -319,10 +330,6 @@ class AristonSensor(SensorEntity):
         sensor_name = SENSORS[param_name][0]
         return f"sensor.{slugify(f'{self._device_name} {sensor_name}')}"
 
-    def _hp_energy_external_statistic_id(self, lifetime_param: str) -> str:
-        sensor_name = SENSORS[lifetime_param][0]
-        return f"{DOMAIN}:{slugify(f'{self._device_name} {sensor_name}')}"
-
     def _safe_get_last_statistics(self, statistic_id, count):
         """Read statistics via recorder helper API (no direct SQL)."""
         if not _RECORDER_STATS_AVAILABLE or not self.hass:
@@ -437,12 +444,12 @@ class AristonSensor(SensorEntity):
         start_365_ts = (cutoff_dt_local - timedelta(days=365)).timestamp()
 
         produced_ids = (
-            self._hp_energy_external_statistic_id(PARAM_HP_CH_PRODUCED_LIFETIME),
-            self._hp_energy_external_statistic_id(PARAM_HP_DHW_PRODUCED_LIFETIME),
+            hp_energy_external_statistic_id(self._device_name, PARAM_HP_CH_PRODUCED_LIFETIME),
+            hp_energy_external_statistic_id(self._device_name, PARAM_HP_DHW_PRODUCED_LIFETIME),
         )
         consumed_ids = (
-            self._hp_energy_external_statistic_id(PARAM_HP_CH_CONSUMED_LIFETIME),
-            self._hp_energy_external_statistic_id(PARAM_HP_DHW_CONSUMED_LIFETIME),
+            hp_energy_external_statistic_id(self._device_name, PARAM_HP_CH_CONSUMED_LIFETIME),
+            hp_energy_external_statistic_id(self._device_name, PARAM_HP_DHW_CONSUMED_LIFETIME),
         )
 
         # Pull enough samples to span a full rolling year at hourly cadence.
@@ -485,17 +492,19 @@ class AristonSensor(SensorEntity):
             if not self._api.available:
                 return
             if self._sensor_type in HP_ENERGY_LIFETIME_PARAMS:
-                statistic_id = self._hp_energy_external_statistic_id(self._sensor_type)
-                entries = self._safe_get_last_statistics(statistic_id, 5)
-                points = self._sum_points(entries)
+                external_id = hp_energy_external_statistic_id(
+                    self._device_name, self._sensor_type
+                )
+                points = self._sum_points(self._safe_get_last_statistics(external_id, 5))
                 self._state = self._latest_sum(points)
                 if self._state is None:
                     self._state = self._api.sensor_values[self._sensor_type][VALUE]
                 self._attrs = {
-                    "energy_statistic_id": statistic_id,
-                    "energy_dashboard_hint": (
-                        "Use this statistic ID (not the sensor entity) as the Energy "
-                        "Dashboard consumption source for hour-by-hour heat pump history."
+                    "energy_statistic_id": external_id,
+                    "energy_dashboard": (
+                        "Add this statistic ID as an individual device in Energy "
+                        "(Developer tools → Statistics to verify hourly data). "
+                        "Do not use this sensor entity as the Energy source."
                     ),
                 }
                 return

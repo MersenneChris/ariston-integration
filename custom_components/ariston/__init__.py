@@ -14,6 +14,7 @@ from homeassistant.const import (
     CONF_USERNAME,
     Platform,
 )
+from homeassistant.components import persistent_notification
 
 try:
     from homeassistant.components.recorder.statistics import (
@@ -71,7 +72,11 @@ from .const import (
     HP_SLOT_MODE_SPLIT,
     HP_ENERGY_LIFETIME_PARAMS,
 )
-from .sensor import sensors_default
+from .sensor import (
+    hp_energy_entity_statistic_id,
+    hp_energy_external_statistic_id,
+    sensors_default,
+)
 from .switch import switches_default
 from .select import selects_deafult
 
@@ -216,11 +221,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             sensor_name = sensors_default[sensor_param][0]
             return f"sensor.{slugify(f'{name} {sensor_name}')}"
 
-        def _hp_energy_external_statistic_id(lifetime_param: str) -> str:
-            """External statistic ID used for Energy Dashboard hourly imports."""
-            sensor_name = sensors_default[lifetime_param][0]
-            return f"{DOMAIN}:{slugify(f'{name} {sensor_name}')}"
-
         async def _query_stat_entries(statistic_id: str):
             try:
                 return await _get_recorder_instance(hass).async_add_executor_job(
@@ -230,7 +230,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 _LOGGER.warning("Could not query DB state for %s: %s", statistic_id, ex)
                 return {}
 
-        async def _init_stat_state(external_statistic_id: str, legacy_entity_statistic_id: str) -> float:
+        async def _init_stat_state(lifetime_param: str) -> float:
             """Seed running sum and already-imported starts from the recorder DB.
 
             Queried directly from the recorder DB so the state survives HA restarts.
@@ -256,6 +256,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
             today_midnight_ts = today_midnight_utc.timestamp()
 
+            external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+            legacy_entity_statistic_id = hp_energy_entity_statistic_id(name, lifetime_param)
             entries = []
             for statistic_id in (external_statistic_id, legacy_entity_statistic_id):
                 last_stats = await _query_stat_entries(statistic_id)
@@ -343,15 +345,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 slot_points.sort(key=lambda item: item[0])
 
                 lifetime_param = _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
-                external_statistic_id = _hp_energy_external_statistic_id(lifetime_param)
-                legacy_entity_statistic_id = _statistic_id_from_param(lifetime_param)
+                external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
                 imported_starts = imported_slots_by_stat_id.setdefault(
                     external_statistic_id, set()
                 )
 
                 if external_statistic_id not in running_sum_by_stat_id:
                     running_sum_by_stat_id[external_statistic_id] = await _init_stat_state(
-                        external_statistic_id, legacy_entity_statistic_id
+                        lifetime_param
                     )
 
                 stats_payload = []
@@ -484,16 +485,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
 
         api.ariston_api.subscribe_sensors(_schedule_recorder_tasks)
-        energy_stat_ids = sorted(
-            _hp_energy_external_statistic_id(p) for p in HP_ENERGY_LIFETIME_PARAMS
-        )
+
+        external_energy_stat_ids = [
+            hp_energy_external_statistic_id(name, param) for param in HP_ENERGY_LIFETIME_PARAMS
+        ]
         _LOGGER.info(
-            "HP Energy Dashboard: configure device consumption using external statistics "
-            "(Settings → Energy → add individual device → pick statistic ID), e.g. %s. "
-            "Use integration option hp_slot_mode=split to spread each closed 2h Ariston "
-            "bucket across its two hours for day-profile charts.",
-            ", ".join(energy_stat_ids),
+            "HP energy hourly statistics (external, importer-owned): %s",
+            ", ".join(external_energy_stat_ids),
         )
+        stat_lines = "\n".join(f"- {stat_id}" for stat_id in external_energy_stat_ids)
+        notify_body = (
+            "Hourly heat-pump energy is stored under external statistic IDs (not the "
+            "lifetime sensor entities). After at least one closed 2-hour Ariston slot, "
+            "verify them in Developer tools → Statistics.\n\n"
+            "Configure the Energy Dashboard individual device consumption using these "
+            "statistic IDs (the Energy entity picker will not list them). If the UI "
+            "does not allow selection, add the ID to /config/.storage/energy under "
+            "energy_sources / device_consumption, then restart Home Assistant.\n\n"
+            f"{stat_lines}\n\n"
+            "Keep hp_slot_mode on split to spread each 2-hour bucket across both hours. "
+            "You may keep recorder.exclude on the lifetime sensor entities; that does "
+            "not affect these statistics."
+        )
+        try:
+            persistent_notification.async_create(
+                hass,
+                notify_body,
+                title="Ariston HP energy — Energy Dashboard setup",
+                notification_id=f"{DOMAIN}_hp_energy_stats_{slugify(name)}",
+            )
+        except Exception:  # noqa: BLE001
+            pass
     else:
         _LOGGER.warning("Recorder statistics helpers are unavailable; HP slot LTS import is disabled")
 
