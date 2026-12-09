@@ -1460,8 +1460,15 @@ class AristonHandler:
                             request_to_send = self._requests_lists[0][0]
                     else:
                         request_to_send = self._requests_lists[0][last_index + 1]
+                elif self._requests_lists[1] and self._last_request in self._requests_lists[1]:
+                    # Continue low-priority rotation (schedules, hp_energy).
+                    last_index_low_prio = self._requests_lists[1].index(self._last_request)
+                    if len(self._requests_lists[1]) <= last_index_low_prio + 1:
+                        request_to_send = self._requests_lists[0][0]
+                    else:
+                        request_to_send = self._requests_lists[1][last_index_low_prio + 1]
+                    self._last_request_low_prio = request_to_send
                 else:
-                    # Low prio less frequent requests (e.g. energy use)
                     request_to_send = self._requests_lists[0][0]
             self._last_request = request_to_send
 

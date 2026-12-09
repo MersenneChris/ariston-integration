@@ -183,7 +183,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     
     # Use default sensors, binary_sensors, switches, and selectors for UI config
     binary_sensors = list(binary_sensors_default)
-    sensors = list(sensors_default)
+    # SCOP and some cost sensors are HA-side only; omit params the cloud API does not fetch.
+    api_sensor_params = set(AristonHandler._SENSOR_LIST)
+    sensors = [param for param in sensors_default if param in api_sensor_params]
     switches = list(switches_default)
     selectors = list(selects_deafult)
     
