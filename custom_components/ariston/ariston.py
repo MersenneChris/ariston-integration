@@ -627,11 +627,34 @@ class AristonHandler:
                 changed_data[sensor] = copy.deepcopy(self._ariston_sensors[sensor])
 
         if changed_data:
-            for iteration in range(len(self._subscribed)):
-                self._subscribed_thread = threading.Timer(
-                    self._TIME_SPLIT, self._subscribed[iteration], args=(changed_data, *self._subscribed_args[iteration]), kwargs=self._subscribed_kwargs[iteration])
-                self._subscribed_thread.start()
+            self._dispatch_sensor_subscribers(changed_data)
 
+    def _dispatch_sensor_subscribers(self, changed_data: dict) -> None:
+        for iteration in range(len(self._subscribed)):
+            self._subscribed_thread = threading.Timer(
+                self._TIME_SPLIT,
+                self._subscribed[iteration],
+                args=(changed_data, *self._subscribed_args[iteration]),
+                kwargs=self._subscribed_kwargs[iteration],
+            )
+            self._subscribed_thread.start()
+
+    def _subscribers_sensors_inform_hp_slots(self) -> None:
+        """Notify subscribers after each hp_energy fetch.
+
+        Slot attributes can change when Ariston finalizes a 2-hour bucket even if
+        the rolled-up 'today' VALUE is unchanged, so a normal change notify can
+        skip the statistics importer.
+        """
+        if not self._subscribed:
+            return
+        changed_data = {
+            param: copy.deepcopy(self._ariston_sensors[param])
+            for param in self._LIST_HP_SLOT_TODAY
+            if param in self._ariston_sensors
+        }
+        if changed_data:
+            self._dispatch_sensor_subscribers(changed_data)
 
     def _subscribers_statuses_inform(self):
         """Inform subscribers about changed API statuses"""
@@ -1354,7 +1377,9 @@ class AristonHandler:
                     self._ariston_sensors[lifetime_param][self._VALUE] = 0
                 self._ariston_sensors[lifetime_param][self._UNITS] = self._UNIT_KWH
 
-        self._subscribers_sensors_inform()
+            self._subscribers_sensors_inform_hp_slots()
+        else:
+            self._subscribers_sensors_inform()
 
     def _get_http_data(self, request_type=""):
         """Common fetching of http data"""
