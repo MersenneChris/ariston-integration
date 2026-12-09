@@ -1,4 +1,5 @@
 """Support for Ariston."""
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta
@@ -407,7 +408,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     statistic_id=external_statistic_id,
                     unit_of_measurement="kWh",
                 )
-                async_add_external_statistics(hass, metadata, stats_payload)
+                try:
+                    async_add_external_statistics(hass, metadata, stats_payload)
+                except Exception as ex:  # noqa: BLE001
+                    _LOGGER.error(
+                        "Failed to import HP energy statistics to %s: %s",
+                        external_statistic_id,
+                        ex,
+                    )
+                    continue
+                _LOGGER.info(
+                    "Imported %d hourly HP energy rows to %s",
+                    len(stats_payload),
+                    external_statistic_id,
+                )
                 _push_lifetime_sensor_value(
                     lifetime_param, running_sum_by_stat_id[external_statistic_id]
                 )
@@ -486,6 +500,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
         api.ariston_api.subscribe_sensors(_schedule_recorder_tasks)
 
+        async def _async_bootstrap_hp_energy_import():
+            """Import closed slots once recorder and the first HP energy payload are ready."""
+            for _ in range(24):
+                if "recorder" not in hass.config.components:
+                    await asyncio.sleep(5)
+                    continue
+                if not api.ariston_api.available:
+                    await asyncio.sleep(5)
+                    continue
+                has_slot_attrs = any(
+                    (api.ariston_api.sensor_values.get(param, {}).get("attributes") or {})
+                    for param in _HP_STATS_PARAMS
+                )
+                if not has_slot_attrs:
+                    await asyncio.sleep(5)
+                    continue
+                await _async_import_hp_slot_statistics(dict.fromkeys(_HP_STATS_PARAMS, True))
+                return
+            _LOGGER.warning(
+                "HP energy statistics bootstrap timed out; imports will run on next slot update"
+            )
+
+        hass.async_create_task(_async_bootstrap_hp_energy_import())
+
         external_energy_stat_ids = [
             hp_energy_external_statistic_id(name, param) for param in HP_ENERGY_LIFETIME_PARAMS
         ]
@@ -496,16 +534,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         stat_lines = "\n".join(f"- {stat_id}" for stat_id in external_energy_stat_ids)
         notify_body = (
             "Hourly heat-pump energy is stored under external statistic IDs (not the "
-            "lifetime sensor entities). After at least one closed 2-hour Ariston slot, "
-            "verify them in Developer tools → Statistics.\n\n"
-            "Configure the Energy Dashboard individual device consumption using these "
-            "statistic IDs (the Energy entity picker will not list them). If the UI "
-            "does not allow selection, add the ID to /config/.storage/energy under "
-            "energy_sources / device_consumption, then restart Home Assistant.\n\n"
+            "lifetime sensor entities). Check Developer tools → Statistics for "
+            "ariston:nimbus_… after restart (watch the log for 'Imported … hourly HP "
+            "energy rows').\n\n"
+            "Developer tools → Statistics may warn about the four lifetime *sensor* "
+            "entities (old sensor.* statistics, no state_class). Use Fix issue / delete "
+            "those entity statistics; Energy will use ariston:… IDs later.\n\n"
+            "Energy Dashboard setup can wait until ariston:… statistics exist.\n\n"
             f"{stat_lines}\n\n"
-            "Keep hp_slot_mode on split to spread each 2-hour bucket across both hours. "
-            "You may keep recorder.exclude on the lifetime sensor entities; that does "
-            "not affect these statistics."
+            "Keep hp_slot_mode on split. Recorder.exclude on lifetime sensor entities "
+            "is OK; it does not block ariston:… statistics."
         )
         try:
             persistent_notification.async_create(

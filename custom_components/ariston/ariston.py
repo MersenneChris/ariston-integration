@@ -248,11 +248,14 @@ class AristonHandler:
         _PARAM_DHW_PROGRAM
     ]
     # Heat pump produced/consumed energy data - today's values
-    _LIST_HP_ENERGY = [
+    _LIST_HP_SLOT_TODAY = [
         _PARAM_HP_CH_PRODUCED_TODAY,
         _PARAM_HP_DHW_PRODUCED_TODAY,
         _PARAM_HP_CH_CONSUMED_TODAY,
         _PARAM_HP_DHW_CONSUMED_TODAY,
+    ]
+    _LIST_HP_ENERGY = [
+        *_LIST_HP_SLOT_TODAY,
         _PARAM_HP_CH_PRODUCED_LIFETIME,
         _PARAM_HP_DHW_PRODUCED_LIFETIME,
         _PARAM_HP_CH_CONSUMED_LIFETIME,
@@ -475,6 +478,7 @@ class AristonHandler:
         # clear read sensor values
         self._ariston_sensors = dict()
         self._subscribed_sensors_old_value = dict()
+        self._subscribed_sensors_old_attributes = dict()
         for sensor in self._SENSOR_LIST:
             if sensor in self._MAP_ARISTON_MULTIZONE_PARAMS:
                 for zone in range(1, self._max_zones + 1):
@@ -484,6 +488,8 @@ class AristonHandler:
             else:
                 self._reset_sensor(sensor)
                 self._subscribed_sensors_old_value[sensor] = None
+        for sensor in self._LIST_HP_SLOT_TODAY:
+            self._subscribed_sensors_old_attributes[sensor] = {}
         
         # clear configuration data
         self._set_param = {}
@@ -601,8 +607,23 @@ class AristonHandler:
         changed_data = dict()
 
         for sensor in self._ariston_sensors:
-            if self._ariston_sensors[sensor][self._VALUE] != self._subscribed_sensors_old_value[sensor]:
-                self._subscribed_sensors_old_value[sensor] = self._ariston_sensors[sensor][self._VALUE]
+            value_changed = (
+                self._ariston_sensors[sensor][self._VALUE]
+                != self._subscribed_sensors_old_value[sensor]
+            )
+            if value_changed:
+                self._subscribed_sensors_old_value[sensor] = self._ariston_sensors[sensor][
+                    self._VALUE
+                ]
+
+            attrs_changed = False
+            if sensor in self._subscribed_sensors_old_attributes:
+                current_attrs = self._ariston_sensors[sensor].get(self._ATTRIBUTES) or {}
+                if current_attrs != self._subscribed_sensors_old_attributes[sensor]:
+                    self._subscribed_sensors_old_attributes[sensor] = copy.deepcopy(current_attrs)
+                    attrs_changed = True
+
+            if value_changed or attrs_changed:
                 changed_data[sensor] = copy.deepcopy(self._ariston_sensors[sensor])
 
         if changed_data:
