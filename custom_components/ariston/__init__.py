@@ -17,6 +17,8 @@ from homeassistant.const import (
 )
 from homeassistant.components import persistent_notification
 
+_STATISTIC_MEAN_TYPE = None
+_recorder_stats_import_error: Optional[Exception] = None
 try:
     from homeassistant.components.recorder.statistics import (
         async_add_external_statistics,
@@ -24,10 +26,49 @@ try:
         get_last_statistics,
     )
     from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
+    from homeassistant.components.recorder.models import StatisticMeanType as _StatisticMeanType
     from homeassistant.components.recorder import get_instance as _get_recorder_instance
+
+    _STATISTIC_MEAN_TYPE = _StatisticMeanType
     _RECORDER_STATS_AVAILABLE = True
-except Exception:
+except Exception as ex:  # noqa: BLE001
+    _recorder_stats_import_error = ex
     _RECORDER_STATS_AVAILABLE = False
+
+
+def _sum_external_stat_metadata(
+    display_name: str, statistic_id: str, source: str
+) -> dict:
+    """Build recorder metadata dict (HA 2025.10+ mean_type / unit_class)."""
+    meta: dict = {
+        "has_sum": True,
+        "name": display_name,
+        "source": source,
+        "statistic_id": statistic_id,
+        "unit_of_measurement": "kWh",
+        "unit_class": None,
+    }
+    if _STATISTIC_MEAN_TYPE is not None:
+        meta["mean_type"] = _STATISTIC_MEAN_TYPE.NONE
+    else:
+        meta["has_mean"] = False
+    return meta
+
+
+def _mean_entity_stat_metadata(statistic_id: str) -> dict:
+    meta: dict = {
+        "has_sum": False,
+        "name": None,
+        "source": "recorder",
+        "statistic_id": statistic_id,
+        "unit_of_measurement": "COP",
+        "unit_class": None,
+    }
+    if _STATISTIC_MEAN_TYPE is not None:
+        meta["mean_type"] = _STATISTIC_MEAN_TYPE.ARITHMETIC
+    else:
+        meta["has_mean"] = True
+    return meta
 
 from .ariston import AristonHandler
 from .const import param_zoned
@@ -304,12 +345,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
         async def _async_import_hp_slot_statistics(changed_data: dict):
             if "recorder" not in hass.config.components:
-                _LOGGER.debug("HP energy import skipped: recorder component not loaded yet")
+                _LOGGER.warning(
+                    "HP energy import skipped: recorder component not loaded yet"
+                )
                 return
 
             if not any(sensor in changed_data for sensor in _HP_STATS_PARAMS):
                 return
 
+            _LOGGER.info("HP energy statistics import running")
             sensor_values = api.ariston_api.sensor_values
             imported_any = False
 
@@ -380,11 +424,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             )
                             imported_starts.add(hour_key)
                             stats_payload.append(
-                                StatisticData(
-                                    start=hour_start,
-                                    state=half_value,
-                                    sum=running_sum_by_stat_id[external_statistic_id],
-                                )
+                                {
+                                    "start": dt_util.as_utc(hour_start),
+                                    "state": half_value,
+                                    "sum": running_sum_by_stat_id[external_statistic_id],
+                                }
                             )
                     else:
                         # Verbatim: one record at the slot start with the full value.
@@ -396,11 +440,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         )
                         imported_starts.add(slot_key)
                         stats_payload.append(
-                            StatisticData(
-                                start=slot_start,
-                                state=slot_value,
-                                sum=running_sum_by_stat_id[external_statistic_id],
-                            )
+                            {
+                                "start": dt_util.as_utc(slot_start),
+                                "state": slot_value,
+                                "sum": running_sum_by_stat_id[external_statistic_id],
+                            }
                         )
 
                 if not stats_payload:
@@ -410,13 +454,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     )
                     continue
 
-                metadata = StatisticMetaData(
-                    has_mean=False,
-                    has_sum=True,
-                    name=sensors_default[lifetime_param][0],
-                    source=DOMAIN,
-                    statistic_id=external_statistic_id,
-                    unit_of_measurement="kWh",
+                metadata = _sum_external_stat_metadata(
+                    sensors_default[lifetime_param][0],
+                    external_statistic_id,
+                    DOMAIN,
                 )
                 try:
                     async_add_external_statistics(hass, metadata, stats_payload)
@@ -438,8 +479,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 )
 
             if not imported_any:
-                _LOGGER.debug(
-                    "HP energy import ran after hp_energy poll; nothing new to write"
+                _LOGGER.info(
+                    "HP energy statistics import finished; no new closed slots to write"
                 )
 
         def _safe_float(value):
@@ -481,24 +522,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     seeded_mean_stat_ids.add(statistic_id)
                     continue
 
-                metadata = StatisticMetaData(
-                    has_mean=True,
-                    has_sum=False,
-                    name=None,
-                    source="recorder",
-                    statistic_id=statistic_id,
-                    unit_of_measurement="COP",
-                )
+                metadata = _mean_entity_stat_metadata(statistic_id)
                 async_import_statistics(
                     hass,
                     metadata,
                     [
-                        StatisticData(
-                            start=seed_start,
-                            mean=round(seed_value, 3),
-                            min=round(seed_value, 3),
-                            max=round(seed_value, 3),
-                        )
+                        {
+                            "start": seed_start,
+                            "mean": round(seed_value, 3),
+                            "min": round(seed_value, 3),
+                            "max": round(seed_value, 3),
+                        }
                     ],
                 )
                 seeded_mean_stat_ids.add(statistic_id)
@@ -568,7 +602,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         except Exception:  # noqa: BLE001
             pass
     else:
-        _LOGGER.warning("Recorder statistics helpers are unavailable; HP slot LTS import is disabled")
+        _LOGGER.error(
+            "Recorder statistics helpers are unavailable; HP energy import is disabled: %s",
+            _recorder_stats_import_error,
+        )
 
     # Start polling after HP statistics subscriber is registered.
     api.ariston_api.start()

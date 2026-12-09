@@ -1,7 +1,7 @@
 {
   "codeowners": ["@MersenneChris"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["recorder"],
   "documentation": "https://github.com/MersenneChris/ariston-integration",
   "domain": "ariston",
   "integration_type": "device",
@@ -11,5 +11,5 @@
   "loggers": ["ariston_nimbus"],
   "requirements": [],
   "supports_reconfigure": true,
-  "version": "1.2.5"
+  "version": "1.2.6"
 }
