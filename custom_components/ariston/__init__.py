@@ -209,10 +209,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         num_ch_zones=num_ch_zones,
     )
     
-    # Start api execution
-    api.ariston_api.start()
-    _LOGGER.info("Ariston API started for %s", name)
-
     if _RECORDER_STATS_AVAILABLE:
         hp_slot_mode = options.get(CONF_HP_SLOT_MODE, HP_SLOT_MODE_SPLIT)
         _LOGGER.info("HP slot mode: %s", hp_slot_mode)
@@ -308,12 +304,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
         async def _async_import_hp_slot_statistics(changed_data: dict):
             if "recorder" not in hass.config.components:
+                _LOGGER.debug("HP energy import skipped: recorder component not loaded yet")
                 return
 
             if not any(sensor in changed_data for sensor in _HP_STATS_PARAMS):
                 return
 
             sensor_values = api.ariston_api.sensor_values
+            imported_any = False
 
             for sensor_param in _HP_STATS_PARAMS:
                 sensor_data = sensor_values.get(sensor_param, {})
@@ -343,6 +341,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     slot_points.append((slot_start, slot_value))
 
                 if not slot_points:
+                    attr_count = len(attributes)
+                    _LOGGER.debug(
+                        "HP energy import: no closed slots for %s (%d slot attributes)",
+                        sensor_param,
+                        attr_count,
+                    )
                     continue
 
                 slot_points.sort(key=lambda item: item[0])
@@ -400,6 +404,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         )
 
                 if not stats_payload:
+                    _LOGGER.debug(
+                        "HP energy import: no new hourly rows for %s (already imported this session)",
+                        external_statistic_id,
+                    )
                     continue
 
                 metadata = StatisticMetaData(
@@ -424,8 +432,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     len(stats_payload),
                     external_statistic_id,
                 )
+                imported_any = True
                 _push_lifetime_sensor_value(
                     lifetime_param, running_sum_by_stat_id[external_statistic_id]
+                )
+
+            if not imported_any:
+                _LOGGER.debug(
+                    "HP energy import ran after hp_energy poll; nothing new to write"
                 )
 
         def _safe_float(value):
@@ -491,14 +505,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 _LOGGER.info("Seeded statistics metadata for %s", statistic_id)
 
         def _schedule_recorder_tasks(changed_data, *_args, **_kwargs):
-            hass.loop.call_soon_threadsafe(
-                hass.async_create_task,
-                _async_import_hp_slot_statistics(changed_data),
-            )
-            hass.loop.call_soon_threadsafe(
-                hass.async_create_task,
-                _async_seed_scop_metadata(changed_data),
-            )
+            try:
+                hass.create_task(_async_import_hp_slot_statistics(changed_data))
+                hass.create_task(_async_seed_scop_metadata(changed_data))
+            except Exception as ex:  # noqa: BLE001
+                _LOGGER.error("Failed to schedule HP energy statistics import: %s", ex)
 
         api.ariston_api.subscribe_sensors(_schedule_recorder_tasks)
 
@@ -558,6 +569,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             pass
     else:
         _LOGGER.warning("Recorder statistics helpers are unavailable; HP slot LTS import is disabled")
+
+    # Start polling after HP statistics subscriber is registered.
+    api.ariston_api.start()
+    _LOGGER.info("Ariston API started for %s", name)
 
     climates = []
     for zone in range(1, num_ch_zones + 1):
