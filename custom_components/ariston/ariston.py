@@ -446,6 +446,9 @@ class AristonHandler:
         Logging settings
         """
         self._logging_level = logging.getLevelName(logging_level)
+        # Options only used to raise this module's logger. The statistics importer
+        # logs on the package logger; keep both at the configured level.
+        logging.getLogger("custom_components.ariston").setLevel(self._logging_level)
         self._LOGGER.setLevel(self._logging_level)
         self._console_handler = logging.StreamHandler()
         self._console_handler.setLevel(self._logging_level)
@@ -1812,7 +1815,7 @@ class AristonHandler:
     def start(self) -> None:
         """Start communication with the server."""
         self._started = True
-        self._LOGGER.info("Connection started")
+        self._LOGGER.info("Connection started (integration %s)", self.version)
         self._timer_periodic_read = threading.Timer(self._TIME_SPLIT, self._queue_get_data)
         self._timer_periodic_read.start()
 

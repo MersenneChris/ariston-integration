@@ -128,6 +128,7 @@ DEFAULT_PERIOD_GET = 30
 DEFAULT_PERIOD_SET = 30
 
 _LOGGER = logging.getLogger(__name__)
+_API_LOGGER = logging.getLogger("custom_components.ariston.ariston")
 
 _HP_STATS_PARAMS = (
     PARAM_HP_CH_PRODUCED_TODAY,
@@ -354,6 +355,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 return
 
             _LOGGER.info("HP energy statistics import running")
+            _API_LOGGER.info("HP energy statistics import running")
             sensor_values = api.ariston_api.sensor_values
             imported_any = False
 
@@ -473,6 +475,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     len(stats_payload),
                     external_statistic_id,
                 )
+                _API_LOGGER.info(
+                    "Imported %d hourly HP energy rows to %s",
+                    len(stats_payload),
+                    external_statistic_id,
+                )
                 imported_any = True
                 _push_lifetime_sensor_value(
                     lifetime_param, running_sum_by_stat_id[external_statistic_id]
@@ -480,6 +487,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
             if not imported_any:
                 _LOGGER.info(
+                    "HP energy statistics import finished; no new closed slots to write"
+                )
+                _API_LOGGER.info(
                     "HP energy statistics import finished; no new closed slots to write"
                 )
 
