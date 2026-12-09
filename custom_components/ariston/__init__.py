@@ -41,17 +41,17 @@ def _sum_external_stat_metadata(
 ) -> dict:
     """Build recorder metadata dict (HA 2025.10+ mean_type / unit_class)."""
     meta: dict = {
+        "has_mean": False,
         "has_sum": True,
         "name": display_name,
         "source": source,
         "statistic_id": statistic_id,
         "unit_of_measurement": "kWh",
-        "unit_class": None,
+        # kWh must be unit class energy or the statistics and Energy pickers omit it.
+        "unit_class": "energy",
     }
     if _STATISTIC_MEAN_TYPE is not None:
         meta["mean_type"] = _STATISTIC_MEAN_TYPE.NONE
-    else:
-        meta["has_mean"] = False
     return meta
 
 
@@ -128,7 +128,6 @@ DEFAULT_PERIOD_GET = 30
 DEFAULT_PERIOD_SET = 30
 
 _LOGGER = logging.getLogger(__name__)
-_API_LOGGER = logging.getLogger("custom_components.ariston.ariston")
 
 _HP_STATS_PARAMS = (
     PARAM_HP_CH_PRODUCED_TODAY,
@@ -355,7 +354,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 return
 
             _LOGGER.info("HP energy statistics import running")
-            _API_LOGGER.info("HP energy statistics import running")
             sensor_values = api.ariston_api.sensor_values
             imported_any = False
 
@@ -409,6 +407,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     )
 
                 stats_payload = []
+                pending_keys = []
+                pending_sum = running_sum_by_stat_id[external_statistic_id]
+                seen_starts = set()
                 for slot_start, slot_value in slot_points:
                     slot_key = slot_start.isoformat()
 
@@ -416,36 +417,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         # Divide the 2-hour bucket evenly across two 1-hour records.
                         half_value = round(slot_value / 2, 6)
                         for offset_hours in (0, 1):
-                            hour_start = slot_start + timedelta(hours=offset_hours)
+                            hour_start = dt_util.as_utc(
+                                slot_start + timedelta(hours=offset_hours)
+                            ).replace(minute=0, second=0, microsecond=0)
                             hour_key = hour_start.isoformat()
-                            if hour_key in imported_starts:
+                            if hour_key in imported_starts or hour_key in seen_starts:
                                 continue
-                            running_sum_by_stat_id[external_statistic_id] = round(
-                                running_sum_by_stat_id[external_statistic_id] + half_value,
-                                6,
-                            )
-                            imported_starts.add(hour_key)
+                            pending_sum = round(pending_sum + half_value, 6)
+                            seen_starts.add(hour_key)
+                            pending_keys.append(hour_key)
                             stats_payload.append(
                                 {
-                                    "start": dt_util.as_utc(hour_start),
+                                    "start": hour_start,
                                     "state": half_value,
-                                    "sum": running_sum_by_stat_id[external_statistic_id],
+                                    "sum": pending_sum,
                                 }
                             )
                     else:
                         # Verbatim: one record at the slot start with the full value.
-                        if slot_key in imported_starts:
-                            continue
-                        running_sum_by_stat_id[external_statistic_id] = round(
-                            running_sum_by_stat_id[external_statistic_id] + slot_value,
-                            6,
+                        hour_start = dt_util.as_utc(slot_start).replace(
+                            minute=0, second=0, microsecond=0
                         )
-                        imported_starts.add(slot_key)
+                        hour_key = hour_start.isoformat()
+                        if hour_key in imported_starts or hour_key in seen_starts:
+                            continue
+                        pending_sum = round(pending_sum + slot_value, 6)
+                        seen_starts.add(hour_key)
+                        pending_keys.append(hour_key)
                         stats_payload.append(
                             {
-                                "start": dt_util.as_utc(slot_start),
+                                "start": hour_start,
                                 "state": slot_value,
-                                "sum": running_sum_by_stat_id[external_statistic_id],
+                                "sum": pending_sum,
                             }
                         )
 
@@ -457,12 +460,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     continue
 
                 metadata = _sum_external_stat_metadata(
-                    sensors_default[lifetime_param][0],
+                    f"{name} hourly {sensors_default[lifetime_param][0]}",
                     external_statistic_id,
                     DOMAIN,
                 )
                 try:
                     async_add_external_statistics(hass, metadata, stats_payload)
+                    await _get_recorder_instance(hass).async_block_till_done()
+                    stored = await _query_stat_entries(external_statistic_id)
+                    stored_rows = stored.get(external_statistic_id, [])
                 except Exception as ex:  # noqa: BLE001
                     _LOGGER.error(
                         "Failed to import HP energy statistics to %s: %s",
@@ -470,15 +476,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         ex,
                     )
                     continue
+                if not stored_rows:
+                    _LOGGER.error(
+                        "Recorder did not store %s. Search the log for "
+                        "'ImportStatisticsTask' or 'duplicated statistic'. "
+                        "These hours will be retried on the next hp_energy poll",
+                        external_statistic_id,
+                    )
+                    continue
+                running_sum_by_stat_id[external_statistic_id] = pending_sum
+                imported_starts.update(pending_keys)
                 _LOGGER.info(
-                    "Imported %d hourly HP energy rows to %s",
+                    "Imported %d hourly HP energy rows to %s (latest sum %s)",
                     len(stats_payload),
                     external_statistic_id,
-                )
-                _API_LOGGER.info(
-                    "Imported %d hourly HP energy rows to %s",
-                    len(stats_payload),
-                    external_statistic_id,
+                    stored_rows[0].get("sum"),
                 )
                 imported_any = True
                 _push_lifetime_sensor_value(
@@ -487,9 +499,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
             if not imported_any:
                 _LOGGER.info(
-                    "HP energy statistics import finished; no new closed slots to write"
-                )
-                _API_LOGGER.info(
                     "HP energy statistics import finished; no new closed slots to write"
                 )
 
