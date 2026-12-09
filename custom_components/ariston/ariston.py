@@ -1493,9 +1493,13 @@ class AristonHandler:
                     if len(self._requests_lists[0]) <= last_index + 1:
                         # Last request was the last item
                         if self._requests_lists[1]:
-                            last_index_low_prio = self._requests_lists[1].index(
-                                self._last_request_low_prio
-                            )
+                            if self._last_request_low_prio in self._requests_lists[1]:
+                                last_index_low_prio = self._requests_lists[1].index(
+                                    self._last_request_low_prio
+                                )
+                            else:
+                                # A previous cycle stored a high-priority request here.
+                                last_index_low_prio = len(self._requests_lists[1]) - 1
                             if len(self._requests_lists[1]) <= last_index_low_prio + 1:
                                 request_to_send = self._requests_lists[1][0]
                             else:
@@ -1512,7 +1516,7 @@ class AristonHandler:
                         request_to_send = self._requests_lists[0][0]
                     else:
                         request_to_send = self._requests_lists[1][last_index_low_prio + 1]
-                    self._last_request_low_prio = request_to_send
+                        self._last_request_low_prio = request_to_send
                 else:
                     request_to_send = self._requests_lists[0][0]
                 self._last_request = request_to_send
