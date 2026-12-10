@@ -205,6 +205,22 @@ def _slot_start_from_index_or_label(slot_index: int, slot_label: str, now: Optio
     return _parse_slot_start_from_range(slot_label, now)
 
 
+def _slot_ready_to_store(slot_start: datetime, now: datetime) -> bool:
+    """Return True when a 2-hour bucket should be written.
+
+    A bucket is stored once its end time has passed. The 22:00-00:00 bucket is
+    the exception: CurrentDay drops it at midnight, so it is taken from the
+    evening polls and refreshed until the day rolls over.
+    """
+    if slot_start + timedelta(hours=2) <= now:
+        return True
+    return (
+        slot_start.hour == 22
+        and slot_start.date() == now.date()
+        and now >= slot_start
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up Ariston from a config entry."""
     hass.data.setdefault(DATA_ARISTON, {DEVICES: {}})
@@ -254,6 +270,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         hp_slot_mode = options.get(CONF_HP_SLOT_MODE, HP_SLOT_MODE_SPLIT)
         _LOGGER.info("HP slot mode: %s", hp_slot_mode)
         imported_slots_by_stat_id = {}
+        written_slot_kwh_by_stat_id = {}
         running_sum_by_stat_id = {}
         seeded_mean_stat_ids = set()
 
@@ -519,10 +536,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     if slot_start is None:
                         continue
 
-                    # Ignore slots that have not fully elapsed yet.
-                    # Ariston slots are 2-hour buckets.
-                    slot_end = slot_start + timedelta(hours=2)
-                    if slot_end > now:
+                    # Ignore slots that are still open. The 22:00-00:00 bucket is
+                    # stored early: after midnight it is no longer in CurrentDay.
+                    if not _slot_ready_to_store(slot_start, now):
                         continue
 
                     try:
@@ -557,24 +573,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
                 stats_payload = []
                 pending_keys = []
+                pending_slot_writes = {}
                 pending_sum = running_sum_by_stat_id[external_statistic_id]
                 seen_starts = set()
+                written_slots = written_slot_kwh_by_stat_id.setdefault(
+                    external_statistic_id, {}
+                )
                 for slot_start, slot_value in slot_points:
                     slot_key = slot_start.isoformat()
+                    previous_value = written_slots.get(slot_key)
+                    if (
+                        previous_value is not None
+                        and abs(previous_value - slot_value) <= 1e-6
+                    ):
+                        continue
+                    revising = previous_value is not None
+                    if revising:
+                        # The 22:00-00:00 value grows through the evening.
+                        pending_sum = round(pending_sum - previous_value, 6)
 
                     if hp_slot_mode == HP_SLOT_MODE_SPLIT:
                         # Divide the 2-hour bucket evenly across two 1-hour records.
                         half_value = round(slot_value / 2, 6)
+                        wrote_hour = False
                         for offset_hours in (0, 1):
                             hour_start = dt_util.as_utc(
                                 slot_start + timedelta(hours=offset_hours)
                             ).replace(minute=0, second=0, microsecond=0)
                             hour_key = hour_start.isoformat()
-                            if hour_key in imported_starts or hour_key in seen_starts:
+                            if (
+                                not revising
+                                and (hour_key in imported_starts or hour_key in seen_starts)
+                            ):
                                 continue
                             pending_sum = round(pending_sum + half_value, 6)
                             seen_starts.add(hour_key)
                             pending_keys.append(hour_key)
+                            wrote_hour = True
                             stats_payload.append(
                                 {
                                     "start": hour_start,
@@ -582,17 +617,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                                     "sum": pending_sum,
                                 }
                             )
+                        if wrote_hour:
+                            pending_slot_writes[slot_key] = slot_value
                     else:
                         # Verbatim: one record at the slot start with the full value.
                         hour_start = dt_util.as_utc(slot_start).replace(
                             minute=0, second=0, microsecond=0
                         )
                         hour_key = hour_start.isoformat()
-                        if hour_key in imported_starts or hour_key in seen_starts:
+                        if (
+                            not revising
+                            and (hour_key in imported_starts or hour_key in seen_starts)
+                        ):
                             continue
                         pending_sum = round(pending_sum + slot_value, 6)
                         seen_starts.add(hour_key)
                         pending_keys.append(hour_key)
+                        pending_slot_writes[slot_key] = slot_value
                         stats_payload.append(
                             {
                                 "start": hour_start,
@@ -635,6 +676,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     continue
                 running_sum_by_stat_id[external_statistic_id] = pending_sum
                 imported_starts.update(pending_keys)
+                written_slots.update(pending_slot_writes)
                 _LOGGER.info(
                     "Imported %d hourly HP energy rows to %s (latest sum %s)",
                     len(stats_payload),
