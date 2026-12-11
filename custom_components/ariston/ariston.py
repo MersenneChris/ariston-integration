@@ -11,6 +11,39 @@ from typing import Union
 from .api_client import AristonApiClient
 
 
+def _histogram_period_slots(histogram_data, tab, series, period):
+    """Return 12 two-hour slot values for one histogram series.
+
+    Index 0 is 00:00-02:00 and index 11 is 22:00-00:00. A negative reading is
+    Ariston's placeholder for a bin that is not filled in yet, so it stays None.
+    Returns None when that period is absent from the response.
+    """
+    if not isinstance(histogram_data, list):
+        return None
+    for item in histogram_data:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get("tab") != tab
+            or item.get("period") != period
+            or item.get("series") != series
+        ):
+            continue
+        values = [None] * 12
+        for slot_idx, data_point in enumerate(item.get("items") or []):
+            if slot_idx > 11 or not isinstance(data_point, dict):
+                continue
+            try:
+                point_val = float(data_point.get("y", 0))
+            except (TypeError, ValueError):
+                continue
+            if point_val < 0:
+                continue
+            values[slot_idx] = point_val
+        return values
+    return None
+
+
 class AristonHandler:
     """
     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1286,6 +1319,39 @@ class AristonHandler:
                         self._LOGGER.debug(f"Ignoring value drop: {hp_dhw_cons} is less than {previous_val}")
             except Exception as ex:
                 self._LOGGER.warning(f'Issue handling heat pump consumed electricity for DHW, {ex}')
+
+            # The 22:00-00:00 bin is filled in about an hour after it ends, so it
+            # is only on PreviousDay. Same response as CurrentDay; no extra request.
+            try:
+                histogram_data = self._hp_energy_data.get("data", {}).get(
+                    "asKwhRaw", {}).get("histogramData", [])
+                if not getattr(self, "_logged_hp_histogram_periods", False):
+                    periods = sorted({
+                        str(item.get("period"))
+                        for item in histogram_data
+                        if isinstance(item, dict) and item.get("period")
+                    })
+                    self._LOGGER.info(
+                        "HP energy histogram periods: %s",
+                        ", ".join(periods) or "(none)",
+                    )
+                    self._logged_hp_histogram_periods = True
+                for tab, series, param in (
+                    ("ProducedEnergy", "Heating", self._PARAM_HP_CH_PRODUCED_TODAY),
+                    ("ProducedEnergy", "Dhw", self._PARAM_HP_DHW_PRODUCED_TODAY),
+                    ("ConsumedElectricity", "Heating", self._PARAM_HP_CH_CONSUMED_TODAY),
+                    ("ConsumedElectricity", "Dhw", self._PARAM_HP_DHW_CONSUMED_TODAY),
+                ):
+                    previous_slots = _histogram_period_slots(
+                        histogram_data, tab, series, "PreviousDay"
+                    )
+                    if previous_slots is None or param not in self._ariston_sensors:
+                        continue
+                    self._ariston_sensors[param]["previous_day_slots"] = previous_slots
+            except Exception as ex:
+                self._LOGGER.warning(
+                    "Issue reading previous-day heat pump energy slots, %s", ex
+                )
 
             # Compute COP sensors (Coefficient of Performance = Produced / Consumed)
             try:

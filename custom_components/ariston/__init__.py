@@ -205,26 +205,13 @@ def _slot_start_from_index_or_label(slot_index: int, slot_label: str, now: Optio
     return _parse_slot_start_from_range(slot_label, now)
 
 
-def _is_open_last_bucket(slot_start: datetime, now: datetime) -> bool:
-    """True for today's 22:00-00:00 bucket while that bucket is still in progress."""
-    return (
-        slot_start.hour == 22
-        and slot_start.date() == now.date()
-        and now >= slot_start
-        and slot_start + timedelta(hours=2) > now
-    )
-
-
 def _slot_ready_to_store(slot_start: datetime, now: datetime) -> bool:
-    """Return True when a 2-hour bucket should be written.
+    """Return True once a 2-hour bucket has ended.
 
-    A bucket is stored once its end time has passed. The 22:00-00:00 bucket is
-    the exception: CurrentDay drops it at midnight, so it is taken from the
-    evening polls and refreshed until the day rolls over.
+    The 22:00-00:00 bucket is not stored from CurrentDay. Ariston fills that
+    bin in about an hour after midnight, on the PreviousDay series.
     """
-    if slot_start + timedelta(hours=2) <= now:
-        return True
-    return _is_open_last_bucket(slot_start, now)
+    return slot_start + timedelta(hours=2) <= now
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -278,6 +265,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         imported_slots_by_stat_id = {}
         written_slot_kwh_by_stat_id = {}
         running_sum_by_stat_id = {}
+        previous_last_bucket_done = {}
+        previous_last_bucket_notes = set()
         seeded_mean_stat_ids = set()
 
         def _statistic_id_from_param(sensor_param: str) -> str:
@@ -383,13 +372,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 moment = dt_util.as_utc(start)
             return moment.replace(minute=0, second=0, microsecond=0)
 
-        async def _async_fetch_hourly_statistics(statistic_id: str) -> list:
+        async def _async_fetch_hourly_statistics(
+            statistic_id: str, start: Optional[datetime] = None
+        ) -> list:
             from homeassistant.components.recorder.statistics import statistics_during_period
+
+            period_start = start or datetime(2000, 1, 1, tzinfo=dt_util.UTC)
 
             def _query():
                 return statistics_during_period(
                     hass,
-                    datetime(2000, 1, 1, tzinfo=dt_util.UTC),
+                    period_start,
                     None,
                     {statistic_id},
                     "hour",
@@ -578,6 +571,145 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 _set_recorder_busy(False)
                 history_migrated.set()
 
+        def _utc_hour(moment: datetime) -> datetime:
+            return dt_util.as_utc(moment).replace(minute=0, second=0, microsecond=0)
+
+        async def _async_apply_previous_day_last_bucket(
+            sensor_data: dict, lifetime_param: str, now: datetime
+        ) -> None:
+            """Insert yesterday's 22:00-00:00 bucket from the PreviousDay series.
+
+            That bin is not in CurrentDay during the evening, and by midnight
+            CurrentDay has rolled. Ariston publishes it on PreviousDay about an
+            hour after midnight. The two hours are inserted ahead of today and
+            every later sum moves forward by the same amount, so today's bars
+            stay the same size.
+            """
+            points = (sensor_data or {}).get("previous_day_slots")
+            external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+            yesterday = (now - timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            note_key = (external_statistic_id, yesterday.date().isoformat())
+            if not isinstance(points, list) or len(points) < 12 or points[11] is None:
+                if note_key not in previous_last_bucket_notes:
+                    previous_last_bucket_notes.add(note_key)
+                    _LOGGER.info(
+                        "Yesterday 22:00-00:00 for %s is not in Ariston previous-day data yet",
+                        external_statistic_id,
+                    )
+                return
+
+            try:
+                slot_value = round(float(points[11]), 6)
+            except (TypeError, ValueError):
+                return
+            if slot_value < 0:
+                return
+
+            done_key = (yesterday.date().isoformat(), slot_value)
+            if previous_last_bucket_done.get(external_statistic_id) == done_key:
+                return
+
+            slot_start = yesterday.replace(hour=22)
+            hour0 = _utc_hour(slot_start)
+            hour1 = _utc_hour(slot_start + timedelta(hours=1))
+            rows = await _async_fetch_hourly_statistics(
+                external_statistic_id, _utc_hour(yesterday.replace(hour=20))
+            )
+            baseline_sum = None
+            baseline_start = None
+            later = {}
+            for row in rows:
+                start = _hour_start_from_stat_row(row)
+                if start is None:
+                    continue
+                recorded_sum = row.get("sum")
+                recorded_sum = None if recorded_sum is None else float(recorded_sum)
+                if start < hour0:
+                    if recorded_sum is not None and (
+                        baseline_start is None or start > baseline_start
+                    ):
+                        baseline_sum = recorded_sum
+                        baseline_start = start
+                    continue
+                hourly = row.get("state")
+                if hourly is None:
+                    hourly = row.get("change")
+                if hourly is None:
+                    continue
+                later[start] = (float(hourly), recorded_sum)
+            if baseline_sum is None:
+                if note_key not in previous_last_bucket_notes:
+                    previous_last_bucket_notes.add(note_key)
+                    _LOGGER.warning(
+                        "Cannot place yesterday 22:00-00:00 on %s; no stored sum before 22:00",
+                        external_statistic_id,
+                    )
+                return
+
+            if hp_slot_mode == HP_SLOT_MODE_SPLIT:
+                half_value = round(slot_value / 2, 6)
+                overrides = {hour0: half_value, hour1: half_value}
+            else:
+                overrides = {hour0: slot_value}
+            states = {start: hourly for start, (hourly, _recorded) in later.items()}
+            states.update(overrides)
+
+            running = round(float(baseline_sum), 6)
+            pre_midnight_sum = running
+            payload = []
+            unchanged = True
+            for start in sorted(states):
+                hourly = round(float(states[start]), 6)
+                running = round(running + hourly, 6)
+                if start <= hour1:
+                    pre_midnight_sum = running
+                existing = later.get(start)
+                if (
+                    existing is None
+                    or abs(existing[0] - hourly) > 0.001
+                    or existing[1] is None
+                    or abs(existing[1] - running) > 0.001
+                ):
+                    unchanged = False
+                payload.append({"start": start, "state": hourly, "sum": running})
+
+            if unchanged:
+                previous_last_bucket_done[external_statistic_id] = done_key
+                return
+
+            metadata = _sum_external_stat_metadata(
+                f"{name} hourly {sensors_default[lifetime_param][0]}",
+                external_statistic_id,
+                DOMAIN,
+            )
+            async_add_external_statistics(hass, metadata, payload)
+            await _get_recorder_instance(hass).async_block_till_done()
+            previous_last_bucket_done[external_statistic_id] = done_key
+            # Today's rows were shifted in the database. If this session already
+            # imported them, keep that memory and continue from the new end sum.
+            # Otherwise today's import rebuilds those hours from the pre-midnight sum.
+            if imported_slots_by_stat_id.get(external_statistic_id):
+                running_sum_by_stat_id[external_statistic_id] = running
+            else:
+                running_sum_by_stat_id[external_statistic_id] = pre_midnight_sum
+            if hp_slot_mode == HP_SLOT_MODE_SPLIT:
+                _LOGGER.info(
+                    "Stored yesterday 22:00-00:00 on %s as %.3f kWh "
+                    "split across the two hours (latest sum %.3f)",
+                    external_statistic_id,
+                    slot_value,
+                    running,
+                )
+            else:
+                _LOGGER.info(
+                    "Stored yesterday 22:00-00:00 on %s as %.3f kWh (latest sum %.3f)",
+                    external_statistic_id,
+                    slot_value,
+                    running,
+                )
+
         async def _async_import_hp_slot_statistics(changed_data: dict):
             await history_migrated.wait()
             if import_lock.locked():
@@ -606,19 +738,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
             for sensor_param in _HP_STATS_PARAMS:
                 sensor_data = sensor_values.get(sensor_param, {})
+                now = dt_util.now()
+                lifetime_param = _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
+                try:
+                    await _async_apply_previous_day_last_bucket(
+                        sensor_data, lifetime_param, now
+                    )
+                except Exception as ex:  # noqa: BLE001
+                    _LOGGER.error(
+                        "Failed to store yesterday 22:00-00:00 for %s: %s",
+                        lifetime_param,
+                        ex,
+                    )
+
                 attributes = sensor_data.get("attributes") or {}
                 if not isinstance(attributes, dict):
                     continue
 
-                now = dt_util.now()
                 slot_points = []
                 for slot_index, (key, raw_value) in enumerate(attributes.items()):
                     slot_start = _slot_start_from_index_or_label(slot_index, key, now)
                     if slot_start is None:
                         continue
 
-                    # Ignore slots that are still open. The 22:00-00:00 bucket is
-                    # stored early: after midnight it is no longer in CurrentDay.
+                    # Still-open buckets stay out. 22:00-00:00 arrives later,
+                    # on the previous-day series, after midnight.
                     if not _slot_ready_to_store(slot_start, now):
                         continue
 
@@ -641,7 +785,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
                 slot_points.sort(key=lambda item: item[0])
 
-                lifetime_param = _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
                 external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
                 imported_starts = imported_slots_by_stat_id.setdefault(
                     external_statistic_id, set()
@@ -668,17 +811,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         and abs(previous_value - slot_value) <= 1e-6
                     ):
                         continue
-                    # Only the in-progress 22:00-00:00 bucket may be rewritten,
-                    # and only as the tail of the series. Rewriting an earlier
-                    # hour from the end-of-day total inflates 00:00.
-                    rewriting_tail = (
-                        previous_value is not None
-                        and _is_open_last_bucket(slot_start, now)
-                    )
-                    if previous_value is not None and not rewriting_tail:
+                    # A closed hour already written in this session stays as it
+                    # is. Rewriting it from the end-of-day total inflates 00:00.
+                    if previous_value is not None:
                         continue
-                    if rewriting_tail:
-                        pending_sum = round(pending_sum - previous_value, 6)
 
                     if hp_slot_mode == HP_SLOT_MODE_SPLIT:
                         # Divide the 2-hour bucket evenly across two 1-hour records.
@@ -689,10 +825,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                                 slot_start + timedelta(hours=offset_hours)
                             ).replace(minute=0, second=0, microsecond=0)
                             hour_key = hour_start.isoformat()
-                            if (
-                                not rewriting_tail
-                                and (hour_key in imported_starts or hour_key in seen_starts)
-                            ):
+                            if hour_key in imported_starts or hour_key in seen_starts:
                                 continue
                             pending_sum = round(pending_sum + half_value, 6)
                             seen_starts.add(hour_key)
@@ -713,10 +846,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             minute=0, second=0, microsecond=0
                         )
                         hour_key = hour_start.isoformat()
-                        if (
-                            not rewriting_tail
-                            and (hour_key in imported_starts or hour_key in seen_starts)
-                        ):
+                        if hour_key in imported_starts or hour_key in seen_starts:
                             continue
                         pending_sum = round(pending_sum + slot_value, 6)
                         seen_starts.add(hour_key)
