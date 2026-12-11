@@ -205,6 +205,16 @@ def _slot_start_from_index_or_label(slot_index: int, slot_label: str, now: Optio
     return _parse_slot_start_from_range(slot_label, now)
 
 
+def _is_open_last_bucket(slot_start: datetime, now: datetime) -> bool:
+    """True for today's 22:00-00:00 bucket while that bucket is still in progress."""
+    return (
+        slot_start.hour == 22
+        and slot_start.date() == now.date()
+        and now >= slot_start
+        and slot_start + timedelta(hours=2) > now
+    )
+
+
 def _slot_ready_to_store(slot_start: datetime, now: datetime) -> bool:
     """Return True when a 2-hour bucket should be written.
 
@@ -214,11 +224,7 @@ def _slot_ready_to_store(slot_start: datetime, now: datetime) -> bool:
     """
     if slot_start + timedelta(hours=2) <= now:
         return True
-    return (
-        slot_start.hour == 22
-        and slot_start.date() == now.date()
-        and now >= slot_start
-    )
+    return _is_open_last_bucket(slot_start, now)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -472,6 +478,73 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 cumulative,
             )
 
+        async def _async_repair_external_sum_chain(lifetime_param: str) -> None:
+            """Rebuild cumulative sums from the stored hourly amounts.
+
+            The chart plots the change in sum. A rewrite of an earlier hour used
+            the end-of-day total as its base, so 00:00 jumped by the whole
+            history while the stored hourly amount (state) stayed the even split.
+            """
+            external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+            rows = await _async_fetch_hourly_statistics(external_statistic_id)
+            points = []
+            for row in rows:
+                start = _hour_start_from_stat_row(row)
+                if start is None:
+                    continue
+                hourly = row.get("state")
+                if hourly is None:
+                    hourly = row.get("change")
+                if hourly is None:
+                    _LOGGER.warning(
+                        "Cannot repair %s; hour %s has no stored amount",
+                        external_statistic_id,
+                        start,
+                    )
+                    return
+                recorded_sum = row.get("sum")
+                points.append(
+                    (start, float(hourly), None if recorded_sum is None else float(recorded_sum))
+                )
+            points.sort(key=lambda item: item[0])
+            if not points:
+                return
+
+            previous_sum = 0.0
+            broken = False
+            for _start, hourly, recorded_sum in points:
+                expected = round(previous_sum + hourly, 6)
+                if recorded_sum is None or abs(recorded_sum - expected) > 0.001:
+                    broken = True
+                    break
+                previous_sum = expected
+            if not broken:
+                return
+
+            cumulative = 0.0
+            payload = []
+            for start, hourly, _recorded_sum in points:
+                hourly = round(hourly, 6)
+                cumulative = round(cumulative + hourly, 6)
+                payload.append({"start": start, "state": hourly, "sum": cumulative})
+
+            metadata = _sum_external_stat_metadata(
+                f"{name} hourly {sensors_default[lifetime_param][0]}",
+                external_statistic_id,
+                DOMAIN,
+            )
+            for offset in range(0, len(payload), 500):
+                async_add_external_statistics(hass, metadata, payload[offset : offset + 500])
+                await asyncio.sleep(0)
+            await _get_recorder_instance(hass).async_block_till_done()
+            running_sum_by_stat_id.pop(external_statistic_id, None)
+            _LOGGER.info(
+                "Rebuilt cumulative sum for %s from %d hourly amounts (total %.3f kWh)",
+                external_statistic_id,
+                len(payload),
+                cumulative,
+            )
+
         async def _async_migrate_legacy_hp_history() -> None:
             _set_recorder_busy(True)
             try:
@@ -490,6 +563,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     except Exception as ex:  # noqa: BLE001
                         _LOGGER.error(
                             "Failed to copy HP energy history for %s: %s",
+                            lifetime_param,
+                            ex,
+                        )
+                    try:
+                        await _async_repair_external_sum_chain(lifetime_param)
+                    except Exception as ex:  # noqa: BLE001
+                        _LOGGER.error(
+                            "Failed to repair HP energy sums for %s: %s",
                             lifetime_param,
                             ex,
                         )
@@ -587,9 +668,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         and abs(previous_value - slot_value) <= 1e-6
                     ):
                         continue
-                    revising = previous_value is not None
-                    if revising:
-                        # The 22:00-00:00 value grows through the evening.
+                    # Only the in-progress 22:00-00:00 bucket may be rewritten,
+                    # and only as the tail of the series. Rewriting an earlier
+                    # hour from the end-of-day total inflates 00:00.
+                    rewriting_tail = (
+                        previous_value is not None
+                        and _is_open_last_bucket(slot_start, now)
+                    )
+                    if previous_value is not None and not rewriting_tail:
+                        continue
+                    if rewriting_tail:
                         pending_sum = round(pending_sum - previous_value, 6)
 
                     if hp_slot_mode == HP_SLOT_MODE_SPLIT:
@@ -602,7 +690,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             ).replace(minute=0, second=0, microsecond=0)
                             hour_key = hour_start.isoformat()
                             if (
-                                not revising
+                                not rewriting_tail
                                 and (hour_key in imported_starts or hour_key in seen_starts)
                             ):
                                 continue
@@ -626,7 +714,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         )
                         hour_key = hour_start.isoformat()
                         if (
-                            not revising
+                            not rewriting_tail
                             and (hour_key in imported_starts or hour_key in seen_starts)
                         ):
                             continue
