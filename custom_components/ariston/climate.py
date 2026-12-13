@@ -52,11 +52,9 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up Ariston climate from a config entry."""
-    _LOGGER.warning("climate.async_setup_entry called - starting climate setup")
     name = entry.data.get(CONF_NAME, "Ariston")
     device = hass.data[DATA_ARISTON][DEVICES][name]
     num_ch_zones = entry.options.get("num_ch_zones", 1)
-    _LOGGER.warning("climate.async_setup_entry - name=%s, num_ch_zones=%d", name, num_ch_zones)
     
     climates = []
     for zone in range(1, num_ch_zones + 1):
@@ -125,7 +123,7 @@ class AristonThermostat(ClimateEntity):
         return maximum_temp
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Return the unit of measurement."""
         try:
             units = self._api.sensor_values[param_zoned(PARAM_CH_SET_TEMPERATURE, self._zone)][UNITS]
@@ -134,7 +132,7 @@ class AristonThermostat(ClimateEntity):
         return units
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         try:
             current_temp = self._api.sensor_values[param_zoned(PARAM_CH_DETECTED_TEMPERATURE, self._zone)][VALUE]
@@ -143,7 +141,7 @@ class AristonThermostat(ClimateEntity):
         return current_temp
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature we try to reach."""
         try:
             target_temp = self._api.sensor_values[param_zoned(PARAM_CH_SET_TEMPERATURE, self._zone)][VALUE]

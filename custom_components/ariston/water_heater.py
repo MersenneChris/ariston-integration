@@ -117,7 +117,7 @@ class AristonWaterHeater(WaterHeaterEntity):
         return features
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the temperature"""
         try:
             current_temp = self._api.sensor_values[PARAM_DHW_STORAGE_TEMPERATURE][VALUE]
@@ -129,7 +129,7 @@ class AristonWaterHeater(WaterHeaterEntity):
         return current_temp
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Return the unit of measurement."""
         try:
             units = self._api.sensor_values[PARAM_DHW_SET_TEMPERATURE][UNITS]
@@ -156,7 +156,7 @@ class AristonWaterHeater(WaterHeaterEntity):
         return maximum_temp
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature we try to reach."""
         try:
             target_temp = self._api.sensor_values[PARAM_DHW_SET_TEMPERATURE][VALUE]

@@ -1,251 +1,137 @@
-# Ariston NET remotethermo integration for Home Assistant
-Thin integration is a side project which works only with 1 zone climate configured. It logs in to Ariston website (https://www.ariston-net.remotethermo.com) and fetches/sets data on that site.
-You are free to modify and distribute it. It is distributed 'as is' with no liability for possible damage.
-Cimate has presets to switch between `off`, `summer` and `winter` in order to be able to control boiler from one entity.
+# Ariston Nimbus Integration for Home Assistant
 
-## Donations
-If you like this app, please consider donating some sum to your local charity organizations or global organization like Red Cross. I don't mind receiving donations myself (you may conact me for more details if you want to), but please consider charity at first.
+Custom integration for [Ariston NET remotethermo](https://www.ariston-net.remotethermo.com). It polls the cloud API and exposes your plant as Home Assistant entities (climate, DHW, sensors, and heat-pump energy statistics).
 
-## Integration slow nature
-Intergation uses api developed by me based on assumptions and test results. It continiously fetches the data from the site with periods determined during tests to have not as many interference with other applications (like Ariston NET application or Google Home application) but be quick enough to get information as soon as possible.
-You may read more about API (`ariston.py`) on the website: https://pypi.org/project/aristonremotethermo/.
+The integration is developed primarily for **Ariston Nimbus** heat pumps. Other Ariston models that appear in the same portal may work for climate and DHW, but heat-pump histogram energy is only fetched for plants that support the Nimbus metering API.
 
-## Integration was tested on and works with:
-  - Ariston Clas Evo
-  - Ariston Genus One with Ariston BCH cylinder
-  - Ariston Nimbus Flex
-  - Ariston Alteas One (note that `internet_weather` is not supported by this model and must not be included in switches or binary sensors)
+**Requirements:** Home Assistant **2026.11** or newer (climate/water heater native temperature API). The **Recorder** integration must be enabled.
 
-## Integration was tested and does not work with:
-  - Ariston Lydos. use https://github.com/chomupashchuk/ariston-aqua-remotethermo-home-assistant instead.
-  - Ariston Velis. use https://github.com/chomupashchuk/ariston-aqua-remotethermo-home-assistant instead.
-  - Ariston Lydos Hybrid. use https://github.com/chomupashchuk/ariston-aqua-remotethermo-home-assistant instead.
+## Installation
 
-## How to check if intergation supports your model
-You may check possible support of your boiler by logging into https://www.ariston-net.remotethermo.com and if climate and water heater parts (like temperatures) are available on the home page, then intergation should potentially work.
+### HACS (recommended)
 
-## Integration installation
-In `/config` folder create `custom_components` folder and folder `ariston` with its contents in it.
-In `configuration.yaml` include:
-```
-ariston:
-  username: !secret ariston_username
-  password: !secret ariston_password
-```
-All optional attributes are described in **Integration attributes**\
-Order of Installation:
-- Copy data to `custom_components`;
-- Restart Home Assistant to find the component;
-- Include data in `configuration.yaml`;
-- Restart Home Asistant to see new services.
+1. Add this repository as a [custom HACS repository](https://hacs.xyz/docs/faq/custom_repositories/).
+2. Install **Ariston Nimbus Integration**.
+3. Restart Home Assistant.
 
-### Integration attributes
-  - `username` - **mandatory** user name used in https://www.ariston-net.remotethermo.com
-  - `password` - **mandatory** password used in https://www.ariston-net.remotethermo.com
-    **! It is recommended for security purposes to not use your common password, just in case !**
-  - `name` - friendly name for integration, default is `Ariston`
-  - `logging` - sets logging level (`CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET`). Default is `WARNING`.
-  - `period_set` - period in seconds between requests to read sensor values (integer, minimum is `30`). Default is `30`.
-  - `period_get`- period in seconds between requests to set sensor values (integer, minimum is `30`). Default is `30`.
-  - `max_set_retries` - attempts to set the value until giving up setting the value. Default is `5`.
-  - `num_ch_zones` - number of CH zones (`1`-`6`). Default is `1`.
+### Manual
 
-#### Switches
-**Some parameters are not supported on all models**
-  - `internet_time` - turn off and on sync with internet time.
-  - `internet_weather` - turn off and on fetching of weather from internet. **WORKS ONLY ON SPECIFIC MODELS WHILE ON OTHERS CAUSES CRASHES**
-  - `ch_auto_function` - turn off and on Auto function.
-  - `dhw_thermal_cleanse_function` - DHW thermal cleanse function enabled.
+Copy `custom_components/ariston` into your Home Assistant `config` folder, then restart.
 
-#### Selectors
-**Some parameters are not supported on all models**
-  - `mode` - mode of boiler (`off` or `summer` or `winter` and others).
-  - `ch_mode` - mode of CH (`manual` or `scheduled` and others).
-  - `dhw_mode` - mode of DHW. Not supported on all models.
-  - `dhw_comfort_function` - DHW comfort function.
-  - `ch_set_temperature` - set CH temperature.
-  - `ch_comfort_temperature` - CH comfort temperature.
-  - `ch_economy_temperature` - CH economy temperature.
-  - `ch_fixed_temperature` - CH Fixed Temperature.
-  - `dhw_set_temperature` - set DHW temperature.
-  - `dhw_comfort_temperature` - DHW storage comfort temperature. Not supported on all models.
-  - `dhw_economy_temperature` - DHW storage economy temperature. Not supported on all models.
+## Setup
 
-#### Sensors
-**Some parameters are not supported on all models**
-  - `ch_antifreeze_temperature` - CH antifreeze temperature.
-  - `ch_detected_temperature` - temperature measured by thermostat.
-  - `ch_mode` - mode of CH (`manual` or `scheduled` and others).
-  - `ch_comfort_temperature` - CH comfort temperature.
-  - `ch_economy_temperature` - CH economy temperature.
-  - `ch_set_temperature` - set CH temperature.
-  - `ch_program` - CH Time Program.
-  - `ch_fixed_temperature` - CH Fixed Temperature.
-  - `ch_flow_temperature` - CH Flow Setpoint Temperature.
-  - `dhw_program` - DHW Time Program.
-  - `dhw_comfort_function` - DHW comfort function.
-  - `dhw_mode` - mode of DHW. Not supported on all models.
-  - `dhw_comfort_temperature` - DHW storage comfort temperature. Not supported on all models.
-  - `dhw_economy_temperature` - DHW storage economy temperature. Not supported on all models.
-  - `dhw_set_temperature` - set DHW temperature.
-  - `dhw_storage_temperature` - DHW storage temperature. Not supported on all models.
-  - `dhw_thermal_cleanse_cycle` - DHW thermal cleanse cycle.
-  - `errors_count` - active errors (no actual errors to test on).
-  - `mode` - mode of boiler (`off` or `summer` or `winter` and others).
-  - `outside_temperature` - outside temperature. Not supported on all models.
-  - `signal_strength` - Wifi signal strength.
-  - `units` - Units of measurement.
-  - `ch_energy_today` - Energy use for CH today (matches values in application for some models, unavailable for other models)
-  - `ch_energy_yesterday` - Energy use for CH yesterday (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_today` - Energy use for DHW today (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_yesterday` - Energy use for DHW yesterday (matches values in application for some models, unavailable for other models)
-  - `ch_energy_last_7_days` - Energy use for CH last 7 days (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_last_7_days` - Energy use for DHW last 7 days (matches values in application for some models, unavailable for other models)
-  - `ch_energy_this_month` - Energy use for CH this month (matches values in application for some models, unavailable for other models)
-  - `ch_energy_last_month` - Energy use for CH last month (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_this_month` - Energy use for DHW this month (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_last_month` - Energy use for DHW last month (matches values in application for some models, unavailable for other models)
-  - `ch_energy_this_year` - Energy use for CH this year (matches values in application for some models, unavailable for other models)
-  - `ch_energy_last_year` - Energy use for CH last year (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_this_year` - Energy use for DHW this year (matches values in application for some models, unavailable for other models)
-  - `dhw_energy_last_year` - Energy use for DHW last year (matches values in application for some models, unavailable for other models)
-  - `ch_energy2_today` - Energy use for CH today (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_yesterday` - Energy use for CH yesterday (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_today` - Energy use for DHW today (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_yesterday` - Energy use for DHW yesterday (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_last_7_days` - Energy use for CH last 7 days (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_last_7_days` - Energy use for DHW last 7 days (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_this_month` - Energy use for CH this month (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_last_month` - Energy use for CH last month (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_this_month` - Energy use for DHW this month (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_last_month` - Energy use for DHW last month (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_this_year` - Energy use for CH this year (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy2_last_year` - Energy use for CH last year (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_this_year` - Energy use for DHW this year (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `dhw_energy2_last_year` - Energy use for DHW last year (has additional energy use compared to energy sensor (unknow what it is) and only viable option for other models)
-  - `ch_energy_delta_today` - Energy use for CH today some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_yesterday` - Energy use for CH yesterday some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_today` - Energy use for DHW today some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_yesterday` - Energy use for DHW yesterday some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_last_7_days` - Energy use for CH last 7 days some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_last_7_days` - Energy use for DHW last 7 days some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_this_month` - Energy use for CH this month some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_last_month` - Energy use for CH last month some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_this_month` - Energy use for DHW this month some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_last_month` - Energy use for DHW last month some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_this_year` - Energy use for CH this year some extra anargy (difference between energy and energy2 for models that have both values)
-  - `ch_energy_delta_last_year` - Energy use for CH last year some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_this_year` - Energy use for DHW this year some extra anargy (difference between energy and energy2 for models that have both values)
-  - `dhw_energy_delta_last_year` - Energy use for DHW last year some extra anargy (difference between energy and energy2 for models that have both values)
-  - `integration_version` - version of the integration
+1. Go to **Settings → Devices & services → Add integration**.
+2. Search for **Ariston Nimbus Integration**.
+3. Enter your remotethermo **email** and **password**, optional **name**, and optional **gateway** ID (see below).
+4. Finish the wizard. Entities are created automatically for whatever your plant reports.
 
-#### Binary sensors
-**Some parameters are not supported on all models**
-  - `ch_auto_function` - CH AUTO function status.
-  - `ch_pilot` - CH Pilot mode.
-  - `dhw_thermal_cleanse_function` - DHW thermal cleanse function.
-  - `heat_pump` - Heating pump status.
-  - `holiday_mode` - Holiday mode status.
-  - `internet_time` - Internet time status.
-  - `internet_weather` - Internet weather status. **WORKS ONLY ON SPECIFIC MODELS WHILE ON OTHERS CAUSES CRASHES**
+Use **Configure** on the integration card for polling intervals, zone count, logging, and heat-pump slot mode.
 
+### Multiple plants on one account
 
-### Example of configuration.yaml entry
-```
-ariston:
-  username: !secret ariston_user
-  password: !secret ariston_password
-  switches:
-    - internet_time
-    - internet_weather
-  sensors:
-    - ch_detected_temperature
-    - ch_mode
-    - ch_comfort_temperature
-    - ch_economy_temperature
-    - ch_set_temperature
-    - dhw_set_temperature
-    - errors_count
-    - mode
-    - outside_temperature
-  binary_sensors:
-    - changing_data
-    - online
-  selector:
-    - mode
-    - ch_mode
-```
+If more than one appliance is linked to your account, each has its own gateway ID in the remotethermo URL when you select it under **Manage appliances**. Add **one config entry per plant**, using a unique name and the matching **Gateway** value.
 
-## Multiple boilers under one account setup
-Multiple boilers can exist under one account and by default first gateway is used to connect to appropriate boiler, so in case of multiple boilers each gateway must be specified individually.
+### Options
 
-### Multiple boilers Gateways collection
-Perform actions in the following order:
-  - Login to https://www.ariston-net.remotethermo.com/
-  - Click on `MANAGE APPLIANCES` or similar (where all appliances are listed)
-  - In the list of devices click on each radio button on the left side, and for each selected device note gateway number in the URL. For example the First device in the list is selected, then URL should look something like `https://www.ariston-net.remotethermo.com/PlantManagement/Index/[GAETWAYNUMBER]>`, note `GAETWAYNUMBER`, which corresponds to device selected. Then select the Second device, note URL change and save new `GAETWAYNUMBER`.
+| Option | Default | Description |
+|--------|---------|-------------|
+| **Get period** | 30 s | Minimum interval between API read cycles (30–3600). |
+| **Set period** | 30 s | Delay before sending queued parameter changes (30–3600). |
+| **Max set retries** | 5 | Retries when a write fails (1–10). |
+| **Logging** | WARNING | Log level for this integration. |
+| **Number of CH zones** | 1 | Central heating zones (1–6). |
+| **HP slot mode** | split | How closed 2-hour Ariston buckets are stored (see [Energy](#heat-pump-energy-and-energy-dashboard)). |
 
-### Example with 4 boilers (2 ariston and 2 aquaariston) with minimal configuration
-```
-ariston:
-  - name: boiler_1_name
-    gw: "BOILER1GW"                         # See GAETWAYNUMBER fetching
-    username: !secret ariston_username
-    password: !secret ariston_password
-    selector:
-      - mode
+Polling is intentionally conservative so the integration coexists with the Ariston app and other cloud clients.
 
-  - name: boiler_2_name
-    gw: "BOILER2GW"                         # See GAETWAYNUMBER fetching
-    username: !secret ariston_username
-    password: !secret ariston_password
-    sensors:
-      - mode
+## Platforms
 
-aquaariston:
-  - name: boiler_3_name
-    gw: "BOILER3GW"                         # See GAETWAYNUMBER fetching
-    username: !secret ariston_username
-    password: !secret ariston_password
-    type: "velis"
-    switches:
-      - power
+The integration creates entities only for parameters your plant exposes. Typical Nimbus setups include:
 
-  - name: boiler_4_name
-    gw: "BOILER4GW"                         # See GAETWAYNUMBER fetching
-    username: !secret ariston_username
-    password: !secret ariston_password
-    type: "lydos"
-    selector:
-      - mode
+- **Climate** — one entity per CH zone (preset modes such as summer/winter/off, heat/auto, target temperature).
+- **Water heater** — DHW temperature and operation mode where supported.
+- **Sensors** — temperatures, modes, programs, outside temperature, Wi‑Fi signal, COP/SCOP, HP “today” energy, and related values.
+- **Switches, selects, binary sensors** — schedules, comfort functions, holiday mode, heat pump running state, and similar features when available.
 
-```
-In example there are 4 devices, for which `GAETWAYNUMBER` was fetched manually and is used as value for `gw` parameter. Parameter `name` must be unique (could be based on `Nickname` from Ariston URL or selected randomly). Gateway must be selected according to integration (see details per integration, which boilers it supports). Sensors, switches, binary sensors and selectors can be specified under each boiler individually. Integration attempts to check for supported gateways when one is specified, and logs corresponding events in case gateway is not found in parsed HTML body.
+Avoid enabling **`internet_weather`** on models that do not support it (can destabilise some boilers).
 
+## Heat pump energy and Energy dashboard
+
+Nimbus reports heat-pump electricity and heat output as **twelve 2-hour buckets per day** (`PlantMetering/GetData`). The integration:
+
+1. Imports **closed** buckets from **CurrentDay** into hourly recorder statistics.
+2. Reconciles **yesterday** from **PreviousDay** (including the **22:00–00:00** bin, which often appears only on the previous-day series).
+3. Keeps cumulative **`sum`** chains consistent when gaps or zero hours are repaired.
+
+### Slot mode
+
+| Mode | Behaviour |
+|------|-----------|
+| **split** (default) | Each closed 2-hour kWh total is split **evenly** across its two hours (better day profile on the Energy dashboard). |
+| **verbatim** | The full bucket is stored on the **slot start** hour only. |
+
+### Where the data lives
+
+Long-term energy is stored as **external statistics**, not on the lifetime sensor entities:
+
+- `ariston:<device> hp ch consumed energy lifetime`
+- `ariston:<device> hp dhw consumed energy lifetime`
+- `ariston:<device> hp ch produced energy lifetime`
+- `ariston:<device> hp dhw produced energy lifetime`
+
+(slugified from your integration **name**, e.g. `ariston:nimbus_hp_ch_consumed_energy_lifetime`.)
+
+Check **Developer tools → Statistics** for these IDs after the first successful `hp_energy` poll (watch the log for `Imported … hourly HP energy rows` or `Reconciled yesterday PreviousDay slots`).
+
+### Energy dashboard setup
+
+1. Wait until the four `ariston:…` statistic series exist.
+2. Under **Settings → Dashboards → Energy**, add **individual devices** using the **consumed** CH and DHW `ariston:…` statistics if you want heat-pump **electricity** breakdown alongside the grid.
+3. Do **not** add the **produced** (heat output) series as grid consumption — that is thermal energy, not electricity.
+4. Do **not** add the four **lifetime sensor** entities to Energy if you already use the `ariston:…` statistics (that double-counts kWh).
+
+You can exclude the lifetime **sensor** entities from Recorder if you like; that does not block `ariston:…` external statistics.
+
+**Today** sensors (`hp_*_today`) show running totals and 2-hour slot attributes for the app/UI; the Energy dashboard should use the hourly **external** statistics.
+
+### Recorder and SCOP
+
+The integration depends on **`recorder`**. Running and 365-day SCOP sensors read from those hourly statistics when available.
 
 ## Services
-`ariston.set_data` - Sets the requested data.
 
-### Service attributes:
-- `entity_id` - **mandatory** entity of Ariston `climate`.
-- for the rest of attributes please see `Developer Tools` tab `Services` within Home Assistant and select `ariston.set_data`. You may also directly read `services.yaml` within the `ariston` folder.
+**`ariston.set_data`** — write parameters via entity context. See **Developer tools → Actions** or `custom_components/ariston/services.yaml` for fields.
 
-### Service use example
-```
-service: ariston.set_data
+Example:
+
+```yaml
+action: ariston.set_data
 data:
-    entity_id: 'climate.ariston'
-    ch_comfort_temperature: 20.5
+  entity_id: climate.nimbus_zone1
+  ch_comfort_temperature: 20.5
 ```
 
-## Some known issues and workarounds
+## Compatibility
 
-### Climate and water_heater entity become unavailable
-Since integration interacts with server, which interacts with boiler directly or via gateway, it is possible that some link in the chain is not working. Integration is designed to constantly retry the connection (requests are sent more reearely in case of multiple faults to reduce load on whole chain). Mostly connection recovers in time, but sometimes restart of router or boiler can help (but not always).
+| Status | Models |
+|--------|--------|
+| **Primary target** | Ariston Nimbus (Flex and related heat pumps using Nimbus metering) |
+| **Reported working** | Clas Evo, Genus One (with BCH), Alteas One (without `internet_weather`) |
+| **Use another integration** | Lydos, Velis, Lydos Hybrid — [ariston-aqua-remotethermo-home-assistant](https://github.com/chomupashchuk/ariston-aqua-remotethermo-home-assistant) |
 
-### Only part of data becomes unavailable after it was available
-Even though many functions are not accessible via integration once boiler configuration (parameter 228 in the menu) changed from 1 (boiler with water heater sensor) to 0 (default configuration without sensor), possibly due to packets corruption on the way or some specific bit sequence. It caused Genus One model not being able to handle DHW. The solution is to enter boiler menu directly and change the value of parameter 228.
-Also boiler might require restart (complete loss of power).
+If climate and DHW appear on the remotethermo home page, basic control will often work. Legacy boiler **energy** sensors (`ch_energy_today`, `ch_energy_this_month`, etc.) are **not** part of this Nimbus-focused build; use HP histogram statistics instead.
 
-### Unexpected status or temperature reported
-For example CH temperature set to 0, which is not in supported range. Try to log in into https://www.ariston-net.remotethermo.com and change the value there. If it does not help try disconnecting heater from electricity and connecting again.
+## Known issues
+
+- **Unavailable entities** — cloud or gateway outages are retried with backoff; power-cycling the router or plant sometimes helps.
+- **Stale or zero temperatures** — correct values in the Ariston app first, then restart the integration if needed.
+- **Genus One DHW** — if DHW disappears after a boiler parameter change (e.g. menu parameter 228), restore the factory sensor configuration on the boiler.
+
+## Support
+
+- [Issue tracker](https://github.com/MersenneChris/ariston-integration/issues)
+- Low-level API notes: [aristonremotethermo on PyPI](https://pypi.org/project/aristonremotethermo/) (related project; this integration embeds its own client)
+
+## License
+
+See `LICENSE.txt`. Provided as-is without warranty.

@@ -15,8 +15,6 @@ from homeassistant.const import (
     CONF_USERNAME,
     Platform,
 )
-from homeassistant.components import persistent_notification
-
 _STATISTIC_MEAN_TYPE = None
 _recorder_stats_import_error: Optional[Exception] = None
 try:
@@ -267,6 +265,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         running_sum_by_stat_id = {}
         previous_last_bucket_done = {}
         previous_last_bucket_notes = set()
+        previous_day_reconcile_done = {}
         seeded_mean_stat_ids = set()
 
         def _statistic_id_from_param(sensor_param: str) -> str:
@@ -574,6 +573,171 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         def _utc_hour(moment: datetime) -> datetime:
             return dt_util.as_utc(moment).replace(minute=0, second=0, microsecond=0)
 
+        async def _async_apply_previous_day_slot_reconciliation(
+            sensor_data: dict, lifetime_param: str, now: datetime
+        ) -> None:
+            """Repair yesterday's closed bins from Ariston's PreviousDay series.
+
+            CurrentDay only covers today, so a missed import (for example 16:00-18:00)
+            would otherwise stay at zero. Slots 0-10 are 00:00-20:00 local; slot 11 is
+            handled separately so 22:00-00:00 keeps its dedicated path.
+            """
+            points = (sensor_data or {}).get("previous_day_slots")
+            external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+            yesterday = (now - timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            reconcile_key = (
+                yesterday.date().isoformat(),
+                tuple(
+                    None
+                    if not isinstance(points, list) or slot_index >= len(points)
+                    or points[slot_index] is None
+                    else round(float(points[slot_index]), 6)
+                    for slot_index in range(11)
+                ),
+            )
+            if previous_day_reconcile_done.get(external_statistic_id) == reconcile_key:
+                return
+            if not isinstance(points, list) or len(points) < 11:
+                return
+
+            overrides: dict[datetime, float] = {}
+            repaired_slots = []
+            earliest_slot_start: Optional[datetime] = None
+            for slot_index in range(11):
+                if points[slot_index] is None:
+                    continue
+                try:
+                    slot_value = round(float(points[slot_index]), 6)
+                except (TypeError, ValueError):
+                    continue
+                if slot_value < 0:
+                    continue
+                slot_start = yesterday.replace(hour=slot_index * 2)
+                hour0 = _utc_hour(slot_start)
+                if earliest_slot_start is None or hour0 < earliest_slot_start:
+                    earliest_slot_start = hour0
+                if hp_slot_mode == HP_SLOT_MODE_SPLIT:
+                    hour1 = _utc_hour(slot_start + timedelta(hours=1))
+                    repaired_slots.append((slot_index, slot_value, hour0, hour1))
+                else:
+                    repaired_slots.append((slot_index, slot_value, hour0, None))
+
+            if not repaired_slots:
+                previous_day_reconcile_done[external_statistic_id] = reconcile_key
+                return
+
+            fetch_from = (earliest_slot_start or _utc_hour(yesterday)) - timedelta(
+                hours=2
+            )
+            rows = await _async_fetch_hourly_statistics(external_statistic_id, fetch_from)
+            recorded: dict[datetime, tuple[Optional[float], Optional[float]]] = {}
+            for row in rows:
+                start = _hour_start_from_stat_row(row)
+                if start is None:
+                    continue
+                hourly = row.get("state")
+                if hourly is None:
+                    hourly = row.get("change")
+                recorded_sum = row.get("sum")
+                recorded[start] = (
+                    None if hourly is None else float(hourly),
+                    None if recorded_sum is None else float(recorded_sum),
+                )
+
+            for slot_index, slot_value, hour0, hour1 in repaired_slots:
+                if hp_slot_mode == HP_SLOT_MODE_SPLIT:
+                    h0 = recorded.get(hour0, (None, None))[0]
+                    h1 = recorded.get(hour1, (None, None))[0]
+                    logged = round((h0 or 0.0) + (h1 or 0.0), 6)
+                    if abs(logged - slot_value) <= 0.001:
+                        continue
+                    half_value = round(slot_value / 2, 6)
+                    overrides[hour0] = half_value
+                    overrides[hour1] = half_value
+                else:
+                    logged = recorded.get(hour0, (None, None))[0] or 0.0
+                    if abs(logged - slot_value) <= 0.001:
+                        continue
+                    overrides[hour0] = slot_value
+
+            if not overrides:
+                previous_day_reconcile_done[external_statistic_id] = reconcile_key
+                return
+
+            baseline_sum = None
+            baseline_start = None
+            earliest = min(overrides)
+            later: dict[datetime, tuple[float, Optional[float]]] = {}
+            for start, (hourly, recorded_sum) in recorded.items():
+                if start < earliest:
+                    if recorded_sum is not None and (
+                        baseline_start is None or start > baseline_start
+                    ):
+                        baseline_sum = recorded_sum
+                        baseline_start = start
+                    continue
+                if hourly is None:
+                    continue
+                later[start] = (hourly, recorded_sum)
+
+            if baseline_sum is None:
+                _LOGGER.warning(
+                    "Cannot reconcile yesterday slots on %s; no stored sum before %s",
+                    external_statistic_id,
+                    earliest.isoformat(),
+                )
+                return
+
+            states = {start: hourly for start, (hourly, _recorded) in later.items()}
+            states.update(overrides)
+            yesterday_last = _utc_hour(yesterday.replace(hour=23))
+
+            running = round(float(baseline_sum), 6)
+            pre_midnight_sum = running
+            payload = []
+            unchanged = True
+            for start in sorted(states):
+                hourly = round(float(states[start]), 6)
+                running = round(running + hourly, 6)
+                if start <= yesterday_last:
+                    pre_midnight_sum = running
+                existing = later.get(start)
+                if (
+                    start in overrides
+                    or existing is None
+                    or abs(existing[0] - hourly) > 0.001
+                    or existing[1] is None
+                    or abs(existing[1] - running) > 0.001
+                ):
+                    unchanged = False
+                payload.append({"start": start, "state": hourly, "sum": running})
+
+            if unchanged:
+                previous_day_reconcile_done[external_statistic_id] = reconcile_key
+                return
+
+            metadata = _sum_external_stat_metadata(
+                f"{name} hourly {sensors_default[lifetime_param][0]}",
+                external_statistic_id,
+                DOMAIN,
+            )
+            async_add_external_statistics(hass, metadata, payload)
+            await _get_recorder_instance(hass).async_block_till_done()
+            previous_day_reconcile_done[external_statistic_id] = reconcile_key
+            if imported_slots_by_stat_id.get(external_statistic_id):
+                running_sum_by_stat_id[external_statistic_id] = running
+            else:
+                running_sum_by_stat_id[external_statistic_id] = pre_midnight_sum
+            _LOGGER.info(
+                "Reconciled yesterday PreviousDay slots on %s (%d hour(s) patched, "
+                "latest sum %.3f)",
+                external_statistic_id,
+                len(overrides),
+                running,
+            )
+
         async def _async_apply_previous_day_last_bucket(
             sensor_data: dict, lifetime_param: str, now: datetime
         ) -> None:
@@ -740,6 +904,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 sensor_data = sensor_values.get(sensor_param, {})
                 now = dt_util.now()
                 lifetime_param = _HP_STATS_TARGET_PARAM.get(sensor_param, sensor_param)
+                try:
+                    await _async_apply_previous_day_slot_reconciliation(
+                        sensor_data, lifetime_param, now
+                    )
+                except Exception as ex:  # noqa: BLE001
+                    _LOGGER.error(
+                        "Failed to reconcile yesterday slots for %s: %s",
+                        lifetime_param,
+                        ex,
+                    )
                 try:
                     await _async_apply_previous_day_last_bucket(
                         sensor_data, lifetime_param, now
@@ -1007,29 +1181,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             "HP energy hourly statistics (external, importer-owned): %s",
             ", ".join(external_energy_stat_ids),
         )
-        stat_lines = "\n".join(f"- {stat_id}" for stat_id in external_energy_stat_ids)
-        notify_body = (
-            "Hourly heat-pump energy is stored under external statistic IDs (not the "
-            "lifetime sensor entities). Check Developer tools → Statistics for "
-            "ariston:nimbus_… after restart (watch the log for 'Imported … hourly HP "
-            "energy rows').\n\n"
-            "Developer tools → Statistics may warn about the four lifetime *sensor* "
-            "entities (old sensor.* statistics, no state_class). Use Fix issue / delete "
-            "those entity statistics; Energy will use ariston:… IDs later.\n\n"
-            "Energy Dashboard setup can wait until ariston:… statistics exist.\n\n"
-            f"{stat_lines}\n\n"
-            "Keep hp_slot_mode on split. Recorder.exclude on lifetime sensor entities "
-            "is OK; it does not block ariston:… statistics."
-        )
-        try:
-            persistent_notification.async_create(
-                hass,
-                notify_body,
-                title="Ariston HP energy — Energy Dashboard setup",
-                notification_id=f"{DOMAIN}_hp_energy_stats_{slugify(name)}",
-            )
-        except Exception:  # noqa: BLE001
-            pass
     else:
         _LOGGER.error(
             "Recorder statistics helpers are unavailable; HP energy import is disabled: %s",
