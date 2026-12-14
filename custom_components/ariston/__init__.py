@@ -263,7 +263,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         imported_slots_by_stat_id = {}
         written_slot_kwh_by_stat_id = {}
         running_sum_by_stat_id = {}
-        previous_last_bucket_done = {}
         previous_last_bucket_notes = set()
         previous_day_reconcile_done = {}
         seeded_mean_stat_ids = set()
@@ -486,8 +485,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     continue
                 hourly = row.get("state")
                 if hourly is None:
-                    hourly = row.get("change")
-                if hourly is None:
                     _LOGGER.warning(
                         "Cannot repair %s; hour %s has no stored amount",
                         external_statistic_id,
@@ -637,9 +634,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 start = _hour_start_from_stat_row(row)
                 if start is None:
                     continue
+                # `change` is this hour's sum minus the previous hour's sum. When that
+                # step is negative the cumulative sum is already wrong; it is not
+                # energy to store. Only the stored hourly amount (state) is.
                 hourly = row.get("state")
-                if hourly is None:
-                    hourly = row.get("change")
                 recorded_sum = row.get("sum")
                 recorded[start] = (
                     None if hourly is None else float(hourly),
@@ -771,10 +769,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             if slot_value < 0:
                 return
 
-            done_key = (yesterday.date().isoformat(), slot_value)
-            if previous_last_bucket_done.get(external_statistic_id) == done_key:
-                return
-
             slot_start = yesterday.replace(hour=22)
             hour0 = _utc_hour(slot_start)
             hour1 = _utc_hour(slot_start + timedelta(hours=1))
@@ -798,8 +792,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         baseline_start = start
                     continue
                 hourly = row.get("state")
-                if hourly is None:
-                    hourly = row.get("change")
                 if hourly is None:
                     continue
                 later[start] = (float(hourly), recorded_sum)
@@ -840,7 +832,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 payload.append({"start": start, "state": hourly, "sum": running})
 
             if unchanged:
-                previous_last_bucket_done[external_statistic_id] = done_key
                 return
 
             metadata = _sum_external_stat_metadata(
@@ -850,7 +841,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             )
             async_add_external_statistics(hass, metadata, payload)
             await _get_recorder_instance(hass).async_block_till_done()
-            previous_last_bucket_done[external_statistic_id] = done_key
             # Today's rows were shifted in the database. If this session already
             # imported them, keep that memory and continue from the new end sum.
             # Otherwise today's import rebuilds those hours from the pre-midnight sum.
