@@ -60,7 +60,7 @@ Avoid enabling **`internet_weather`** on models that do not support it (can dest
 Nimbus reports heat-pump electricity and heat output as **twelve 2-hour buckets per day** (`PlantMetering/GetData`). The integration:
 
 1. Imports **closed** buckets from **CurrentDay** into hourly recorder statistics.
-2. Reconciles **yesterday's earlier bins** from **PreviousDay**. The **22:00–00:00** bin is written only by its own handler, as one even split across 22:00 and 23:00.
+2. Reconciles **yesterday's earlier bins** from **PreviousDay**. The **22:00–00:00** bin is written only by its own handler, as one even split across 22:00 and 23:00. Today's bins are placed from their slot labels, so a 22:00–00:00 bin still listed at the start of CurrentDay cannot shift the rest of the day.
 3. Keeps cumulative **`sum`** chains consistent when gaps or zero hours are repaired.
 
 ### Slot mode

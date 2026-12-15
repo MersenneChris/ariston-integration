@@ -185,22 +185,24 @@ def _parse_slot_start_from_range(slot_label: str, now: Optional[datetime] = None
 
 
 def _slot_start_from_index_or_label(slot_index: int, slot_label: str, now: Optional[datetime] = None) -> Optional[datetime]:
-    """Resolve a 2-hour slot start datetime using API order first, label second.
+    """Resolve a CurrentDay bin to the clock hour named by its label.
 
-    Ariston returns CurrentDay slot arrays in chronological order from midnight,
-    and labels can be ambiguous around 12 AM/PM. Using the slot index avoids
-    label ambiguity and prevents off-by-2h placement in recorder statistics.
+    The attribute dict only keeps filled bins, and CurrentDay can still list
+    yesterday's 22:00-00:00 bin first (`10-12 AM`). Placing that position at
+    midnight stores last night on today's 00:00 and shifts every later bin
+    by two hours. The label is the bin's own hours. List position is used
+    only when the label does not parse.
     """
+    parsed = _parse_slot_start_from_range(slot_label, now)
+    if parsed is not None:
+        return parsed
+
     if now is None:
         now = dt_util.now()
-
-    # Primary mapping: position 0..11 -> 00, 02, ..., 22 local hour.
     if isinstance(slot_index, int) and 0 <= slot_index <= 11:
         start_hour = slot_index * 2
         return now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-
-    # Fallback for unexpected payload shapes.
-    return _parse_slot_start_from_range(slot_label, now)
+    return None
 
 
 def _slot_ready_to_store(slot_start: datetime, now: datetime) -> bool:
@@ -265,6 +267,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         running_sum_by_stat_id = {}
         previous_last_bucket_notes = set()
         previous_day_reconcile_done = {}
+        slot_label_shift_logged = set()
+        open_slot_clear_checked = {}
         seeded_mean_stat_ids = set()
 
         def _statistic_id_from_param(sensor_param: str) -> str:
@@ -920,13 +924,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     continue
 
                 slot_points = []
+                label_mismatches = []
                 for slot_index, (key, raw_value) in enumerate(attributes.items()):
+                    label_start = _parse_slot_start_from_range(str(key), now)
+                    if (
+                        label_start is not None
+                        and slot_index <= 11
+                        and label_start.hour != slot_index * 2
+                    ):
+                        label_mismatches.append(
+                            f"{key} is {label_start.hour:02d}:00"
+                        )
                     slot_start = _slot_start_from_index_or_label(slot_index, key, now)
                     if slot_start is None:
                         continue
 
-                    # Still-open buckets stay out. 22:00-00:00 arrives later,
-                    # on the previous-day series, after midnight.
+                    # Still-open buckets stay out. 22:00-00:00 on CurrentDay is
+                    # yesterday's bin until midnight; PreviousDay writes it.
                     if not _slot_ready_to_store(slot_start, now):
                         continue
 
@@ -938,18 +952,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         continue
                     slot_points.append((slot_start, slot_value))
 
-                if not slot_points:
-                    attr_count = len(attributes)
-                    _LOGGER.debug(
-                        "HP energy import: no closed slots for %s (%d slot attributes)",
-                        sensor_param,
-                        attr_count,
-                    )
-                    continue
-
                 slot_points.sort(key=lambda item: item[0])
 
                 external_statistic_id = hp_energy_external_statistic_id(name, lifetime_param)
+                if label_mismatches and external_statistic_id not in slot_label_shift_logged:
+                    slot_label_shift_logged.add(external_statistic_id)
+                    _LOGGER.info(
+                        "CurrentDay bins on %s follow their labels, not list position: %s",
+                        external_statistic_id,
+                        ", ".join(label_mismatches),
+                    )
                 imported_starts = imported_slots_by_stat_id.setdefault(
                     external_statistic_id, set()
                 )
@@ -1024,10 +1036,85 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             }
                         )
 
+                # A +2h shift parks the latest closed bin in the still-open
+                # slot. That slot is not written above, so drop a non-zero
+                # state there. Do not mark the hour imported: the real bin
+                # has to be able to replace the zero once the slot closes.
+                open_local = now.replace(
+                    hour=(now.hour // 2) * 2,
+                    minute=0,
+                    second=0,
+                    microsecond=0,
+                )
+                if (
+                    not _slot_ready_to_store(open_local, now)
+                    and open_slot_clear_checked.get(external_statistic_id)
+                    != _utc_hour(open_local).isoformat()
+                ):
+                    offsets = (0, 1) if hp_slot_mode == HP_SLOT_MODE_SPLIT else (0,)
+                    open_hours = [
+                        _utc_hour(open_local + timedelta(hours=offset))
+                        for offset in offsets
+                    ]
+                    open_rows = await _async_fetch_hourly_statistics(
+                        external_statistic_id,
+                        open_hours[0] - timedelta(hours=1),
+                    )
+                    open_state = {}
+                    anchor = None
+                    anchor_start = None
+                    for row in stats_payload:
+                        if row["start"] < open_hours[0] and (
+                            anchor_start is None or row["start"] > anchor_start
+                        ):
+                            anchor = row["sum"]
+                            anchor_start = row["start"]
+                    anchor_from_payload = anchor is not None
+                    for row in open_rows:
+                        start = _hour_start_from_stat_row(row)
+                        if start is None:
+                            continue
+                        if start in open_hours and row.get("state") is not None:
+                            open_state[start] = float(row["state"])
+                        if (
+                            not anchor_from_payload
+                            and start < open_hours[0]
+                            and row.get("sum") is not None
+                            and (anchor_start is None or start > anchor_start)
+                        ):
+                            anchor = float(row["sum"])
+                            anchor_start = start
+                    if anchor is None:
+                        anchor = pending_sum
+                    cleared_open = False
+                    for start in open_hours:
+                        state = open_state.get(start)
+                        if state is None or abs(state) <= 0.001:
+                            continue
+                        if start.isoformat() in seen_starts:
+                            continue
+                        stats_payload.append(
+                            {"start": start, "state": 0.0, "sum": anchor}
+                        )
+                        cleared_open = True
+                        _LOGGER.info(
+                            "Cleared %.3f kWh from the still-open slot at %s on %s",
+                            state,
+                            start.isoformat(),
+                            external_statistic_id,
+                        )
+                    if cleared_open:
+                        pending_sum = anchor
+                    else:
+                        open_slot_clear_checked[external_statistic_id] = open_hours[
+                            0
+                        ].isoformat()
+
                 if not stats_payload:
                     _LOGGER.debug(
-                        "HP energy import: no new hourly rows for %s (already imported this session)",
+                        "HP energy import: no new hourly rows for %s (%d closed slots)",
                         external_statistic_id,
+                        len(slot_points),
                     )
                     continue
 
@@ -1036,6 +1123,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     external_statistic_id,
                     DOMAIN,
                 )
+                stats_payload.sort(key=lambda row: row["start"])
                 try:
                     async_add_external_statistics(hass, metadata, stats_payload)
                     await _get_recorder_instance(hass).async_block_till_done()
