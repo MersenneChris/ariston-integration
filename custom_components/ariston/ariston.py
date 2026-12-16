@@ -1371,9 +1371,9 @@ class AristonHandler:
                     if previous_slots is None or param not in self._ariston_sensors:
                         continue
                     self._ariston_sensors[param]["previous_day_slots"] = previous_slots
-                    # CurrentDay by position too. Position 0 is not today's
-                    # 00:00-02:00 bin, so it cannot be placed from the filled-bin
-                    # dict that the today sensors expose as attributes.
+                    # CurrentDay by position too (0 is 00:00-02:00), so an
+                    # unfilled slot cannot move the later ones the way the
+                    # filled-bin attribute dict can.
                     current_slots = _histogram_period_slots(
                         histogram_data, tab, series, "CurrentDay"
                     )

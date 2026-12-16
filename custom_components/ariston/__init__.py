@@ -927,11 +927,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 label_mismatches = []
                 current_slots = sensor_data.get("current_day_slots")
                 if isinstance(current_slots, list) and len(current_slots) >= 12:
-                    # CurrentDay position 0 is yesterday's 22:00-00:00 (it is
-                    # the same figure PreviousDay carries, and that handler
-                    # owns it). Today's 00:00-02:00 is position 1, 02:00-04:00
-                    # is position 2, and position 11 is 20:00-22:00.
-                    for position in range(1, 12):
+                    # Position 0 is 00:00-02:00, position 1 is 02:00-04:00 and
+                    # so on. Position 11 is 22:00-00:00, which is not closed
+                    # until midnight and is written by the PreviousDay handler.
+                    # Unfilled bins stay None, so they keep their position.
+                    for position in range(0, 12):
                         raw_slot = current_slots[position]
                         if raw_slot is None:
                             continue
@@ -942,7 +942,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                         if slot_value < 0:
                             continue
                         slot_start = now.replace(
-                            hour=(position - 1) * 2,
+                            hour=position * 2,
                             minute=0,
                             second=0,
                             microsecond=0,
