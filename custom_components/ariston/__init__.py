@@ -925,6 +925,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
                 slot_points = []
                 label_mismatches = []
+                current_slots = sensor_data.get("current_day_slots")
+                if isinstance(current_slots, list) and len(current_slots) >= 12:
+                    # CurrentDay position 0 is yesterday's 22:00-00:00 (it is
+                    # the same figure PreviousDay carries, and that handler
+                    # owns it). Today's 00:00-02:00 is position 1, 02:00-04:00
+                    # is position 2, and position 11 is 20:00-22:00.
+                    for position in range(1, 12):
+                        raw_slot = current_slots[position]
+                        if raw_slot is None:
+                            continue
+                        try:
+                            slot_value = float(raw_slot)
+                        except (TypeError, ValueError):
+                            continue
+                        if slot_value < 0:
+                            continue
+                        slot_start = now.replace(
+                            hour=(position - 1) * 2,
+                            minute=0,
+                            second=0,
+                            microsecond=0,
+                        )
+                        if not _slot_ready_to_store(slot_start, now):
+                            continue
+                        slot_points.append((slot_start, slot_value))
+                    attributes = {}
                 for slot_index, (key, raw_value) in enumerate(attributes.items()):
                     label_start = _parse_slot_start_from_range(str(key), now)
                     if (

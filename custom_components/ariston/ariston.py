@@ -1336,6 +1336,29 @@ class AristonHandler:
                         ", ".join(periods) or "(none)",
                     )
                     self._logged_hp_histogram_periods = True
+                # Log the raw bins once per local day (and after a restart) so
+                # slot placement can be checked against what Ariston sends.
+                log_day = datetime.date.today().isoformat()
+                if getattr(self, "_logged_hp_histogram_day", None) != log_day:
+                    self._logged_hp_histogram_day = log_day
+                    for item in histogram_data:
+                        if (
+                            not isinstance(item, dict)
+                            or item.get("tab") != "ConsumedElectricity"
+                            or item.get("period") not in ("CurrentDay", "PreviousDay")
+                        ):
+                            continue
+                        self._LOGGER.info(
+                            "HP energy raw bins %s %s %s: %s",
+                            item.get("tab"),
+                            item.get("series"),
+                            item.get("period"),
+                            [
+                                (point.get("x"), point.get("y"))
+                                for point in (item.get("items") or [])
+                                if isinstance(point, dict)
+                            ],
+                        )
                 for tab, series, param in (
                     ("ProducedEnergy", "Heating", self._PARAM_HP_CH_PRODUCED_TODAY),
                     ("ProducedEnergy", "Dhw", self._PARAM_HP_DHW_PRODUCED_TODAY),
@@ -1348,6 +1371,14 @@ class AristonHandler:
                     if previous_slots is None or param not in self._ariston_sensors:
                         continue
                     self._ariston_sensors[param]["previous_day_slots"] = previous_slots
+                    # CurrentDay by position too. Position 0 is not today's
+                    # 00:00-02:00 bin, so it cannot be placed from the filled-bin
+                    # dict that the today sensors expose as attributes.
+                    current_slots = _histogram_period_slots(
+                        histogram_data, tab, series, "CurrentDay"
+                    )
+                    if current_slots is not None:
+                        self._ariston_sensors[param]["current_day_slots"] = current_slots
             except Exception as ex:
                 self._LOGGER.warning(
                     "Issue reading previous-day heat pump energy slots, %s", ex
