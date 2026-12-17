@@ -1005,17 +1005,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 written_slots = written_slot_kwh_by_stat_id.setdefault(
                     external_statistic_id, {}
                 )
+                # Ariston reports a bin that has just closed as 0 until it has
+                # filled it in, about an hour later. A slot written as 0 must
+                # be corrected when the real figure arrives. When any slot
+                # already written this session now has a different value,
+                # rewrite today's closed slots from the pre-midnight sum so
+                # the sum chain stays consistent.
+                correcting = any(
+                    written_slots.get(start.isoformat()) is not None
+                    and abs(written_slots[start.isoformat()] - value) > 1e-6
+                    for start, value in slot_points
+                )
+                if correcting:
+                    pending_sum = await _init_stat_state(lifetime_param)
+                    running_sum_by_stat_id[external_statistic_id] = pending_sum
+                    _LOGGER.info(
+                        "Ariston revised a closed HP energy bin on %s; "
+                        "rewriting today's closed slots",
+                        external_statistic_id,
+                    )
                 for slot_start, slot_value in slot_points:
                     slot_key = slot_start.isoformat()
                     previous_value = written_slots.get(slot_key)
                     if (
-                        previous_value is not None
+                        not correcting
+                        and previous_value is not None
                         and abs(previous_value - slot_value) <= 1e-6
                     ):
-                        continue
-                    # A closed hour already written in this session stays as it
-                    # is. Rewriting it from the end-of-day total inflates 00:00.
-                    if previous_value is not None:
                         continue
 
                     if hp_slot_mode == HP_SLOT_MODE_SPLIT:
@@ -1027,7 +1043,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                                 slot_start + timedelta(hours=offset_hours)
                             ).replace(minute=0, second=0, microsecond=0)
                             hour_key = hour_start.isoformat()
-                            if hour_key in imported_starts or hour_key in seen_starts:
+                            if hour_key in seen_starts or (
+                                not correcting and hour_key in imported_starts
+                            ):
                                 continue
                             pending_sum = round(pending_sum + half_value, 6)
                             seen_starts.add(hour_key)
@@ -1048,7 +1066,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                             minute=0, second=0, microsecond=0
                         )
                         hour_key = hour_start.isoformat()
-                        if hour_key in imported_starts or hour_key in seen_starts:
+                        if hour_key in seen_starts or (
+                            not correcting and hour_key in imported_starts
+                        ):
                             continue
                         pending_sum = round(pending_sum + slot_value, 6)
                         seen_starts.add(hour_key)
